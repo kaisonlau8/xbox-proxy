@@ -27,6 +27,7 @@ from .clash import (
     apply_clash_integration,
     filter_xbox_connections,
     flush_xbox_cdn_connections,
+    is_excluded_auto_proxy,
 )
 from .config import (
     BENCHMARK_STATE_PATH,
@@ -53,7 +54,7 @@ _DOH_ECS_REGIONS: tuple[tuple[str, str], ...] = (
     ("JP", "210.130.1.1/24"),
 )
 
-_STACK_CANDIDATES: tuple[str, ...] = ("system", "mixed", "mips")
+_STACK_CANDIDATES: tuple[str, ...] = ("mixed", "gvisor")
 
 
 def _utc_now_iso() -> str:
@@ -271,14 +272,14 @@ def _load_proxy_clusters(clash_verge_dir: str = "") -> dict[str, tuple[str, int]
 
 def _select_top_leaf_nodes(
     client: MihomoClient,
-    limit: int = 6,
+    limit: int = 4,
     clash_verge_dir: str = "",
-) -> tuple[str | None, list[tuple[str, int]]]:
-    """Screen all leaf nodes concurrently and return cluster-diverse fastest nodes."""
+) -> tuple[str | None, list[tuple[str, int]], dict[str, int]]:
+    """Screen all non-dummy leaf nodes concurrently; return (orig_now, top_diverse, delay_map)."""
     try:
         payload = client.get_proxies()
     except MihomoError:
-        return None, []
+        return None, [], {}
     proxies_map = payload.get("proxies") or {}
     group = proxies_map.get(XBOX_GROUP_NAME)
     orig_now = str(group.get("now")) if isinstance(group, dict) and group.get("now") else None
@@ -286,19 +287,24 @@ def _select_top_leaf_nodes(
     leaf_names: list[str] = []
     if isinstance(group, dict):
         for name in group.get("all") or []:
+            s_name = str(name)
+            if is_excluded_auto_proxy(s_name):
+                continue
             info = proxies_map.get(name) or {}
             ptype = str(info.get("type") or "")
             if ptype and ptype not in _BUILTIN_PROXY_TYPES:
-                leaf_names.append(str(name))
+                leaf_names.append(s_name)
     else:
         for name, info in proxies_map.items():
-            if not isinstance(info, dict):
+            s_name = str(name)
+            if is_excluded_auto_proxy(s_name) or not isinstance(info, dict):
                 continue
             ptype = str(info.get("type") or "")
             if ptype and ptype not in _BUILTIN_PROXY_TYPES:
-                leaf_names.append(str(name))
+                leaf_names.append(s_name)
 
     scored: list[tuple[str, int]] = []
+    delay_map: dict[str, int] = {}
     if leaf_names:
         workers = min(16, len(leaf_names))
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -319,17 +325,17 @@ def _select_top_leaf_nodes(
                     delay = None
                 if isinstance(delay, int) and delay > 0:
                     scored.append((node_name, delay))
+                    delay_map[node_name] = delay
 
     scored.sort(key=lambda pair: pair[1])
     if limit <= 0:
-        return orig_now, []
+        return orig_now, [], delay_map
 
     clusters = _load_proxy_clusters(clash_verge_dir)
     selected: list[tuple[str, int]] = []
     seen_clusters: set[tuple[str, int]] = set()
     picked_names: set[str] = set()
 
-    # Pass 1: one fastest node per distinct (server, port) physical cluster
     for name, delay in scored:
         if len(selected) >= limit:
             break
@@ -341,7 +347,6 @@ def _select_top_leaf_nodes(
         selected.append((name, delay))
         picked_names.add(name)
 
-    # Pass 2: fill remaining slots if fewer distinct clusters responded
     if len(selected) < limit:
         for name, delay in scored:
             if len(selected) >= limit:
@@ -350,7 +355,7 @@ def _select_top_leaf_nodes(
                 selected.append((name, delay))
                 picked_names.add(name)
 
-    return orig_now, selected
+    return orig_now, selected, delay_map
 
 
 def _make_strategy_cfg(
@@ -411,6 +416,44 @@ def _format_remote_dests(conns: list[dict[str, Any]], limit: int = 6) -> list[st
     return seen
 
 
+def _wait_for_active_download(
+    client: MihomoClient,
+    cfg: AppConfig,
+    min_MBps: float = 1.0,
+    max_wait_s: float = 18.0,
+    settle_s: float = 2.5,
+    stop_event: threading.Event | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Poll until Xbox download ramps >= min_MBps, then settle for TCP cwnd ramp.
+
+    Returns True if download became active before timeout, False otherwise.
+    """
+    if max_wait_s <= 0:
+        return False
+    prev_conns = _sample_xbox_conns(client, cfg)
+    prev_map: dict[str, int] = {
+        str(c["id"]): max(0, int(c.get("download") or 0))
+        for c in prev_conns
+        if c.get("id")
+    }
+    elapsed = 0.0
+    poll_step = 0.5
+    while elapsed < max_wait_s:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        sleep_fn(poll_step)
+        elapsed += poll_step
+        curr_conns = _sample_xbox_conns(client, cfg)
+        delta_b, prev_map = compute_per_conn_delta(prev_map, curr_conns)
+        inst_MBps = (delta_b / (1024.0 * 1024.0)) / poll_step
+        if inst_MBps >= min_MBps:
+            if settle_s > 0:
+                _sleep_interruptible(settle_s, stop_event, sleep_fn)
+            return True
+    return False
+
+
 def _evaluate_candidate(
     cand: dict[str, Any],
     base_cfg: AppConfig,
@@ -419,13 +462,16 @@ def _evaluate_candidate(
     sample_seconds: int,
     warmup_seconds: int,
     stop_event: threading.Event | None,
-    do_apply: Callable[[AppConfig, MihomoClient], dict[str, Any]],
+    do_apply: Callable[..., dict[str, Any]],
     do_flush: Callable[..., int],
     sleep_fn: Callable[[float], None],
     on_tick: Callable[[float, int], None],
     verify_tun: bool = False,
+    delay_map: dict[str, int] | None = None,
+    ramp_wait_s: float = 18.0,
+    settle_s: float = 2.5,
 ) -> tuple[dict[str, Any] | None, bool]:
-    """Run warmup + sample loop for a single candidate strategy."""
+    """Run ramp-aware warmup + sample loop for a single candidate strategy."""
     cand_cfg = _make_strategy_cfg(
         base_cfg,
         cand["mode"],
@@ -433,7 +479,10 @@ def _evaluate_candidate(
         tun_stack=cand["tun_stack"],
         anytls_disable_reuse=cand["anytls_disable_reuse"],
     )
-    do_apply(cand_cfg, client)
+    try:
+        do_apply(cand_cfg, client, delay_map=delay_map)
+    except TypeError:
+        do_apply(cand_cfg, client)
 
     if verify_tun:
         try:
@@ -445,7 +494,7 @@ def _evaluate_candidate(
             pass
 
     target_node = cand["proxy_node"] or orig_xbox_now
-    if target_node:
+    if target_node and not is_excluded_auto_proxy(target_node):
         try:
             client.select_proxy(XBOX_GROUP_NAME, target_node)
         except MihomoError:
@@ -456,8 +505,22 @@ def _evaluate_candidate(
     except MihomoError:
         pass
 
-    if _sleep_interruptible(warmup_seconds, stop_event, sleep_fn):
-        return None, True
+    if warmup_seconds > 0:
+        if _sleep_interruptible(warmup_seconds, stop_event, sleep_fn):
+            return None, True
+
+    if ramp_wait_s > 0:
+        _wait_for_active_download(
+            client,
+            cand_cfg,
+            min_MBps=1.0,
+            max_wait_s=ramp_wait_s,
+            settle_s=settle_s,
+            stop_event=stop_event,
+            sleep_fn=sleep_fn,
+        )
+        if stop_event is not None and stop_event.is_set():
+            return None, True
 
     baseline_conns = _sample_xbox_conns(client, cand_cfg)
     prev_map: dict[str, int] = {
@@ -522,19 +585,21 @@ def run_benchmark(
     cfg_path: Path = LOCAL_CONFIG_PATH,
     sample_seconds: int = 8,
     warmup_seconds: int = 2,
-    top_nodes_limit: int = 5,
+    top_nodes_limit: int = 4,
     tune_tun_stack: bool = True,
+    ramp_wait_s: float = 18.0,
+    settle_s: float = 2.5,
     stop_event: threading.Event | None = None,
     state_path: Path | None = None,
     probe_fn: Callable[..., dict[str, Any]] | None = None,
-    apply_fn: Callable[[AppConfig, MihomoClient], dict[str, Any]] | None = None,
+    apply_fn: Callable[..., dict[str, Any]] | None = None,
     flush_fn: Callable[..., int] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     save_cfg_fn: Callable[[AppConfig, Path], None] | None = None,
     update_cfg_cb: Callable[[AppConfig], None] | None = None,
     on_state: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Run 2-stage cluster-diverse tournament + TUN stack A/B self-tuning."""
+    """Run ramp-aware 2-stage tournament (Turbo + diverse single nodes + smart) & TUN stack A/B."""
     eff_state_path = state_path or BENCHMARK_STATE_PATH
     do_probe = probe_fn or probe_cdn_edges
     do_apply = apply_fn or apply_clash_integration
@@ -545,7 +610,8 @@ def run_benchmark(
     warmup_seconds = max(0, int(warmup_seconds))
     top_nodes_limit = max(1, int(top_nodes_limit))
 
-    base_stack = _normalize_tun_stack(getattr(cfg, "tun_stack", "")) or "mixed"
+    raw_base_stack = _normalize_tun_stack(getattr(cfg, "tun_stack", ""))
+    base_stack = raw_base_stack if raw_base_stack in _STACK_CANDIDATES else "mixed"
     base_disable_reuse = bool(getattr(cfg, "anytls_disable_reuse", True))
 
     state = empty_benchmark_state()
@@ -577,15 +643,44 @@ def run_benchmark(
             _publish()
             return state
 
-        # Step 2: Screen all leaf proxies concurrently and pick cluster-diverse fastest nodes
-        orig_xbox_now, top_nodes = _select_top_leaf_nodes(
+        # Step 2: Screen all non-dummy leaf proxies concurrently
+        orig_xbox_now, top_nodes, delay_map = _select_top_leaf_nodes(
             client,
             limit=top_nodes_limit,
             clash_verge_dir=cfg.clash_verge_dir,
         )
+        # Ensure we never restore a dummy subscription info banner node
+        if orig_xbox_now and is_excluded_auto_proxy(orig_xbox_now):
+            orig_xbox_now = top_nodes[0][0] if top_nodes else None
+        elif not orig_xbox_now and top_nodes:
+            orig_xbox_now = top_nodes[0][0]
 
-        # Step 3: Build Round-1 qualification candidates
-        r1_candidates: list[dict[str, Any]] = []
+        # Step 3: Build Round-1 qualification candidates (Turbo first!)
+        r1_candidates: list[dict[str, Any]] = [
+            {
+                "id": "turbo_multi_line",
+                "label": "多节点并发聚合 Turbo · 多专线并发",
+                "mode": "turbo",
+                "round": 1,
+                "tun_stack": base_stack,
+                "anytls_disable_reuse": base_disable_reuse,
+                "cdn_hosts": {},
+                "proxy_node": orig_xbox_now,
+            }
+        ]
+        for idx, (node_name, delay_ms) in enumerate(top_nodes, start=1):
+            r1_candidates.append(
+                {
+                    "id": f"global_node_{idx}",
+                    "label": f"全局代理 · {node_name} ({delay_ms}ms)",
+                    "mode": "global",
+                    "round": 1,
+                    "tun_stack": base_stack,
+                    "anytls_disable_reuse": base_disable_reuse,
+                    "cdn_hosts": {},
+                    "proxy_node": node_name,
+                }
+            )
         best_v6 = edges.get("best_ipv6")
         if isinstance(best_v6, dict) and best_v6.get("ip"):
             r1_candidates.append(
@@ -597,7 +692,7 @@ def run_benchmark(
                     "tun_stack": base_stack,
                     "anytls_disable_reuse": base_disable_reuse,
                     "cdn_hosts": {h: str(best_v6["ip"]) for h in XBOX_PINNABLE_CDN_HOSTS},
-                    "proxy_node": None,
+                    "proxy_node": orig_xbox_now,
                 }
             )
         else:
@@ -610,21 +705,7 @@ def run_benchmark(
                     "tun_stack": base_stack,
                     "anytls_disable_reuse": base_disable_reuse,
                     "cdn_hosts": {},
-                    "proxy_node": None,
-                }
-            )
-
-        for idx, (node_name, delay_ms) in enumerate(top_nodes, start=1):
-            r1_candidates.append(
-                {
-                    "id": f"global_node_{idx}",
-                    "label": f"全局代理 · {node_name} ({delay_ms}ms)",
-                    "mode": "global",
-                    "round": 1,
-                    "tun_stack": base_stack,
-                    "anytls_disable_reuse": base_disable_reuse,
-                    "cdn_hosts": {},
-                    "proxy_node": node_name,
+                    "proxy_node": orig_xbox_now,
                 }
             )
 
@@ -655,7 +736,9 @@ def run_benchmark(
             entry, stopped = _evaluate_candidate(
                 cand, cfg, client, orig_xbox_now,
                 sample_seconds, warmup_seconds, stop_event,
-                do_apply, do_flush, sleep_fn, _tick, verify_tun=False,
+                do_apply, do_flush, sleep_fn, _tick,
+                verify_tun=False, delay_map=delay_map,
+                ramp_wait_s=ramp_wait_s, settle_s=settle_s,
             )
             if stopped:
                 break
@@ -665,7 +748,7 @@ def run_benchmark(
                 _publish()
             done_steps += 1
 
-        # Round 2: Self-Iteration TUN stack A/B on Round-1 winner
+        # Round 2: Self-Iteration TUN stack A/B (mixed vs gvisor ONLY — never system!)
         r1_max = max((r["avg_MBps"] for r in results), default=0.0)
         xbox_idle = r1_max < 0.02
         if not stopped and tune_tun_stack and not xbox_idle and results:
@@ -700,7 +783,9 @@ def run_benchmark(
                 entry2, stopped = _evaluate_candidate(
                     cand2, cfg, client, orig_xbox_now,
                     sample_seconds, warmup_seconds, stop_event,
-                    do_apply, do_flush, sleep_fn, _tick2, verify_tun=True,
+                    do_apply, do_flush, sleep_fn, _tick2,
+                    verify_tun=True, delay_map=delay_map,
+                    ramp_wait_s=ramp_wait_s, settle_s=settle_s,
                 )
                 if stopped:
                     break
@@ -711,7 +796,10 @@ def run_benchmark(
                 done_steps += 1
 
         if stopped:
-            do_apply(cfg, client)
+            try:
+                do_apply(cfg, client, delay_map=delay_map)
+            except TypeError:
+                do_apply(cfg, client)
             if orig_xbox_now:
                 try:
                     client.select_proxy(XBOX_GROUP_NAME, orig_xbox_now)
@@ -732,7 +820,7 @@ def run_benchmark(
 
         if xbox_idle:
             best_v6_ok = isinstance(best_v6, dict) and best_v6.get("ok")
-            target_id = "smart_pin_v6" if best_v6_ok else "smart_alidns"
+            target_id = "smart_pin_v6" if best_v6_ok else "turbo_multi_line"
             winner = next((r for r in results if r["id"] == target_id), results[0])
         else:
             winner = max(results, key=lambda r: (r["avg_MBps"], r["p50_mbps"], r["peak_MBps"]))
@@ -753,9 +841,12 @@ def run_benchmark(
         do_save_cfg(winner_cfg, cfg_path)
         if update_cfg_cb is not None:
             update_cfg_cb(winner_cfg)
-        do_apply(winner_cfg, client)
+        try:
+            do_apply(winner_cfg, client, delay_map=delay_map)
+        except TypeError:
+            do_apply(winner_cfg, client)
         final_node = winner["proxy_node"] or orig_xbox_now
-        if final_node:
+        if final_node and not is_excluded_auto_proxy(final_node):
             try:
                 client.select_proxy(XBOX_GROUP_NAME, final_node)
             except MihomoError:

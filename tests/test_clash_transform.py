@@ -106,7 +106,12 @@ def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
     assert once["tcp-concurrent"] is True
     assert once["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
     assert once["tun"]["stack"] == "mixed"
+    assert once["tun"]["processors-per-channel"] == 4
     assert all(p.get("disable-reuse") is True for p in once["proxies"] if p["type"] == "anytls")
+    turbo_group = next(g for g in once["proxy-groups"] if g["name"] == "Xbox-Turbo")
+    assert turbo_group["type"] == "load-balance"
+    assert turbo_group["strategy"] == "round-robin"
+    assert turbo_group["lazy"] is False
     assert once["sniffer"]["enable"] is True
     assert once["sniffer"]["force-dns-mapping"] is True
     assert once["sniffer"]["parse-pure-ip"] is True
@@ -176,6 +181,56 @@ def test_cdn_hosts_pin_and_flush_xbox_cdn_connections() -> None:
     assert clash.flush_xbox_cdn_connections(fc, gcfg, force_all_cdn=False) == 1
     assert [c.args[0] for c in fc.close_connection.call_args_list] == ["cdn-direct"]
 
+    # Turbo mode flushes only CDN/:80 connections NOT chaining through Xbox-Turbo
+    fc.reset_mock()
+    tcfg = _sample_cfg("turbo")
+    fc.get_connections.return_value = {
+        "connections": [
+            {"id": "cdn-turbo", "metadata": {"network": "tcp", "sourceIP": "192.168.1.103", "destinationPort": "80", "host": "assets1.xboxlive.com"}, "chains": ["Node-Alpha", "Xbox-Turbo"]},
+            {"id": "cdn-single", "metadata": {"network": "tcp", "sourceIP": "192.168.1.103", "destinationPort": "80", "host": "assets1.xboxlive.com"}, "chains": ["Node-Alpha", "Xbox"]},
+            {"id": "teredo", "metadata": {"network": "udp", "sourceIP": "192.168.1.103", "destinationPort": "3544"}, "chains": ["Node-Alpha", "Xbox"]},
+        ]
+    }
+    assert clash.flush_xbox_cdn_connections(fc, tcfg, force_all_cdn=False) == 1
+    assert [c.args[0] for c in fc.close_connection.call_args_list] == ["cdn-single"]
+
+
+def test_excluded_dummy_and_turbo_selection_and_rules() -> None:
+    assert clash.is_excluded_auto_proxy("剩余流量：100 GB") is True
+    assert clash.is_excluded_auto_proxy("套餐到期 2027-01-01") is True
+    assert clash.is_excluded_auto_proxy("官网 example.invalid") is True
+    assert clash.is_excluded_auto_proxy("HK-Premium 2x") is True
+    assert clash.is_excluded_auto_proxy("HK-Fast 1.5倍") is True
+    assert clash.is_excluded_auto_proxy("TW-Node 高倍") is True
+    assert clash.is_excluded_auto_proxy("HK-Line-01") is False
+    assert clash.is_excluded_auto_proxy("SG-Lite 0.5x") is False
+
+    raw = {
+        "proxies": [
+            {"name": "剩余流量：100 GB", "type": "anytls", "server": "info.example.invalid", "port": 443},
+            {"name": "HK-2x-Expensive", "type": "anytls", "server": "hk2x.example.invalid", "port": 443},
+            {"name": "HK-01", "type": "anytls", "server": "hk1.example.invalid", "port": 443},
+            {"name": "HK-01-Alias", "type": "anytls", "server": "hk1.example.invalid", "port": 443},
+            {"name": "TW-01", "type": "anytls", "server": "tw1.example.invalid", "port": 443},
+            {"name": "US-Slow", "type": "anytls", "server": "us1.example.invalid", "port": 443},
+        ]
+    }
+    cfg = _sample_cfg("turbo")
+    cfg.turbo_max_delay_ms = 80
+    cfg.turbo_max_nodes = 10
+    delays = {"HK-01": 28, "HK-01-Alias": 30, "TW-01": 55, "US-Slow": 180}
+    picked = clash.select_turbo_proxy_names(raw, cfg, delay_map=delays)
+    assert picked == ["HK-01", "TW-01"]
+
+    transformed = clash.transform_mihomo_config(raw, cfg, delay_map=delays)
+    rules = transformed["rules"]
+    assert any("assets1.xboxlive.com" in r and r.endswith(",Xbox-Turbo") for r in rules)
+    assert any("(NETWORK,tcp),(DST-PORT,80)),Xbox-Turbo" in r for r in rules)
+    assert any("SRC-IP-CIDR,192.168.1.103/32,Xbox,no-resolve" in r for r in rules)
+    # Switching back to global strips all Xbox-Turbo rules cleanly
+    global_cfg = clash.transform_mihomo_config(transformed, _sample_cfg("global"))
+    assert not any("Xbox-Turbo" in r for r in global_cfg["rules"])
+
 
 def test_transform_mihomo_config_block_quic_toggle_idempotent() -> None:
     raw = _sample_mihomo_yaml()
@@ -228,6 +283,8 @@ def test_script_js_inject_remove_idempotent_and_executes_in_node() -> None:
         assert out["allow-lan"] is True
         assert out["tcp-concurrent"] is True
         assert out["tun"]["stack"] == "mixed"
+        assert out["tun"]["processors-per-channel"] == 4
+        assert any(g["name"] == "Xbox-Turbo" and g["strategy"] == "round-robin" for g in out["proxy-groups"])
         assert all(p.get("disable-reuse") is True for p in out["proxies"] if p["type"] == "anytls")
         assert out["dns"]["nameserver-policy"]["+.assets1.xboxlive.com"] == ["https://223.5.5.5/dns-query#DIRECT"]
         assert out["proxy-groups"][0]["name"] == "Xbox"
@@ -449,7 +506,8 @@ def test_benchmark_delta_and_run_winner_selection(tmp_path: Path) -> None:
         def get_proxies(self):
             return {
                 "proxies": {
-                    "Xbox": {"type": "Selector", "now": "Node-A", "all": ["Node-A", "Node-B", "Node-C", "DIRECT"]},
+                    "Xbox": {"type": "Selector", "now": "剩余流量：100 GB", "all": ["剩余流量：100 GB", "Node-A", "Node-B", "Node-C", "DIRECT"]},
+                    "剩余流量：100 GB": {"type": "AnyTLS", "udp": True},
                     "Node-A": {"type": "AnyTLS", "udp": True},
                     "Node-B": {"type": "AnyTLS", "udp": True},
                     "Node-C": {"type": "AnyTLS", "udp": True},
@@ -458,7 +516,7 @@ def test_benchmark_delta_and_run_winner_selection(tmp_path: Path) -> None:
             }
 
         def test_proxy_delay(self, name: str, url: str = "", timeout: int = 2500):
-            return {"Node-A": 30, "Node-B": 40, "Node-C": 50}.get(name)
+            return {"剩余流量：100 GB": 10, "Node-A": 30, "Node-B": 40, "Node-C": 50}.get(name)
 
         def select_proxy(self, group: str, name: str):
             return None
@@ -466,11 +524,13 @@ def test_benchmark_delta_and_run_winner_selection(tmp_path: Path) -> None:
         def get_connections(self):
             tick_counter["n"] += 1
             mode_now, hosts_now, stack_now = applied_history[-1] if applied_history else ("smart", {}, "mixed")
-            # Make Round-2 system stack beat mixed on the Round-1 winning strategy
-            if mode_now == "global" and stack_now == "system":
-                step = 8 * 1024 * 1024
+            # Make Round-2 gvisor beat mixed on the Round-1 winning turbo strategy
+            if mode_now == "turbo" and stack_now == "gvisor":
+                step = 10 * 1024 * 1024
+            elif mode_now == "turbo":
+                step = 6 * 1024 * 1024
             elif mode_now == "global":
-                step = 5 * 1024 * 1024
+                step = 4 * 1024 * 1024
             else:
                 step = 1 * 1024 * 1024
             return {
@@ -485,13 +545,14 @@ def test_benchmark_delta_and_run_winner_selection(tmp_path: Path) -> None:
                 ]
             }
 
-    # Verify cluster diversity picks Node-A (cluster 1) and Node-C (cluster 2) before duplicate Node-B (cluster 1)
+    # Verify dummy excluded + cluster diversity picks Node-A (cluster 1) and Node-C (cluster 2)
     verge_dir = tmp_path / "verge-clusters"
     verge_dir.mkdir()
     (verge_dir / "clash-verge.yaml").write_text(
         yaml.safe_dump(
             {
                 "proxies": [
+                    {"name": "剩余流量：100 GB", "server": "info.example.invalid", "port": 443},
                     {"name": "Node-A", "server": "s1.example.invalid", "port": 443},
                     {"name": "Node-B", "server": "s1.example.invalid", "port": 443},
                     {"name": "Node-C", "server": "s2.example.invalid", "port": 443},
@@ -500,8 +561,9 @@ def test_benchmark_delta_and_run_winner_selection(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    _, diversified = benchmark._select_top_leaf_nodes(_BenchClient(), limit=2, clash_verge_dir=str(verge_dir))
+    _, diversified, delay_map = benchmark._select_top_leaf_nodes(_BenchClient(), limit=2, clash_verge_dir=str(verge_dir))
     assert [name for name, _ in diversified] == ["Node-A", "Node-C"]
+    assert "剩余流量：100 GB" not in delay_map
 
     state_file = tmp_path / "benchmark_state.json"
     cfg_file = tmp_path / "config.local.json"
@@ -520,16 +582,22 @@ def test_benchmark_delta_and_run_winner_selection(tmp_path: Path) -> None:
         warmup_seconds=0,
         top_nodes_limit=2,
         tune_tun_stack=True,
+        ramp_wait_s=0.0,
+        settle_s=0.0,
         state_path=state_file,
         probe_fn=lambda iface, domain: fake_edges,
-        apply_fn=lambda c, cl: applied_history.append((c.mode, dict(c.cdn_hosts), c.tun_stack)) or {"ok": True},
+        apply_fn=lambda c, cl, **kw: applied_history.append((c.mode, dict(c.cdn_hosts), c.tun_stack)) or {"ok": True},
         flush_fn=lambda cl, c, force_all_cdn=True: 1,
         sleep_fn=lambda _: None,
     )
     assert res["phase"] == "done"
     assert res["xbox_idle"] is False
-    assert any(r["round"] == 2 and r["tun_stack"] == "system" for r in res["results"])
-    assert res["winner"]["tun_stack"] == "system"
+    # Never tests frozen macOS 'system' stack!
+    assert not any(r["tun_stack"] == "system" for r in res["results"])
+    assert res["results"][0]["id"] == "turbo_multi_line"
+    assert any(r["round"] == 2 and r["tun_stack"] == "gvisor" for r in res["results"])
+    assert res["winner"]["mode"] == "turbo"
+    assert res["winner"]["tun_stack"] == "gvisor"
     assert res["winner"]["anytls_disable_reuse"] is True
     assert len(res["winner"]["samples_mbps"]) == 2
     assert res["winner"]["p50_mbps"] > 0

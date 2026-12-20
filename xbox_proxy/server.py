@@ -342,6 +342,23 @@ async def handle_config_update(request: web.Request) -> web.Response:
             }
             new_data[key] = cleaned_hosts
             continue
+        if key == "turbo_max_nodes":
+            try:
+                new_data[key] = max(2, min(32, int(val)))
+            except (TypeError, ValueError):
+                return web.json_response({"ok": False, "error": "Invalid turbo_max_nodes"}, status=400)
+            continue
+        if key == "turbo_max_delay_ms":
+            try:
+                new_data[key] = max(20, min(500, int(val)))
+            except (TypeError, ValueError):
+                return web.json_response({"ok": False, "error": "Invalid turbo_max_delay_ms"}, status=400)
+            continue
+        if key == "mode":
+            if val not in ("global", "turbo", "smart"):
+                return web.json_response({"ok": False, "error": "mode must be global, turbo, or smart"}, status=400)
+            new_data[key] = val
+            continue
         if key == "listen_port":
             try:
                 new_data[key] = int(val)
@@ -402,7 +419,7 @@ async def handle_clash_apply(request: web.Request) -> web.Response:
 
     cfg = _get_cfg(app)
     mode = body.get("mode")
-    if mode in ("global", "smart") and mode != cfg.mode:
+    if mode in ("global", "turbo", "smart") and mode != cfg.mode:
         cfg_data = cfg.to_dict()
         cfg_data["mode"] = mode
         cfg = AppConfig.from_dict(cfg_data)
@@ -630,7 +647,7 @@ async def handle_benchmark_start(request: web.Request) -> web.Response:
     try:
         duration = max(1, min(60, int(body.get("duration") or 8)))
         warmup = max(0, min(15, int(body.get("warmup") if body.get("warmup") is not None else 2)))
-        top_nodes = max(1, min(12, int(body.get("top_nodes") if body.get("top_nodes") is not None else 5)))
+        top_nodes = max(1, min(12, int(body.get("top_nodes") if body.get("top_nodes") is not None else 4)))
         tune_stack = bool(body.get("tune_stack") if body.get("tune_stack") is not None else True)
     except (TypeError, ValueError):
         return web.json_response({"ok": False, "error": "Invalid benchmark parameters"}, status=400)

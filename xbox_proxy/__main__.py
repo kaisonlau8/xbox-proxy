@@ -186,7 +186,7 @@ def _cmd_apply_clash(args: argparse.Namespace) -> int:
     from .clash import apply_clash_integration
 
     cfg = load_config(LOCAL_CONFIG_PATH)
-    if args.mode in ("global", "smart"):
+    if args.mode in ("global", "turbo", "smart"):
         data = cfg.to_dict()
         data["mode"] = args.mode
         cfg = AppConfig.from_dict(data)
@@ -293,16 +293,16 @@ def main(argv: list[str] | None = None) -> int:
     p_disc.set_defaults(func=_cmd_discover)
 
     p_apply = sub.add_parser("apply-clash", help="Inject Xbox rules/group into Clash Verge & hot-reload")
-    p_apply.add_argument("--mode", choices=["global", "smart"], default=None)
+    p_apply.add_argument("--mode", choices=["global", "turbo", "smart"], default=None)
     p_apply.set_defaults(func=_cmd_apply_clash)
 
     p_restore = sub.add_parser("restore-clash", help="Restore original Clash Verge scripts & config")
     p_restore.set_defaults(func=_cmd_restore_clash)
 
     p_bench = sub.add_parser("benchmark", help="Probe CDN edges and benchmark Xbox download strategies")
-    p_bench.add_argument("--duration", type=int, default=8)
+    p_bench.add_argument("--duration", type=int, default=10)
     p_bench.add_argument("--warmup", type=int, default=2)
-    p_bench.add_argument("--top-nodes", type=int, default=6)
+    p_bench.add_argument("--top-nodes", type=int, default=4)
     p_bench.add_argument("--no-stack-tune", action="store_true")
     p_bench.add_argument("--json", action="store_true")
     p_bench.set_defaults(func=_cmd_benchmark)

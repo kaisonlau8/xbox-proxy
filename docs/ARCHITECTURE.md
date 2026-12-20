@@ -91,6 +91,15 @@ ISP 下发的 IPv6 前缀可能动态变化，Xbox 也会轮换 SLAAC 临时地�
    - `SRC-IP-CIDR,fd58:626f:7836::/64,Xbox,no-resolve`
    - `SRC-IP-CIDR,<gua>/128,Xbox,no-resolve`（每个已探测到的 GUA）
 
+### `mode: "turbo"`（多节点聚合下载，控制面粘性）
+Xbox 游戏下载会并发打开 10–15 条无状态 HTTP `:80` Range 请求，单节点带宽受限时可通过 `Xbox-Turbo`（Mihomo `type: load-balance`, `strategy: round-robin`）横向叠加多条低延迟线路：
+1. LAN / `fe80::/10` `DIRECT` 安全守卫；
+2. `UDP 443 -> REJECT`（若启用 `block_quic`）；
+3. 针对每个 Xbox 源 CIDR，将 `XBOX_CDN_DIRECT_SUFFIXES` 与 `(NETWORK,tcp),(DST-PORT,80)` 下载流指向 `Xbox-Turbo`（自动剔除订阅信息占位项与高倍率节点，按 `(server, port, sni)` 物理端点去重，默认最多聚合 `turbo_max_nodes=10` 个低延迟节点）；
+4. 其余流量（Xbox Live 认证、商店、Teredo `UDP 3544`、YouTube `:443`）通过 `SRC-IP-CIDR,<cidr>,Xbox,no-resolve` 粘性保持在单个高速节点上。
+
+同时注入 `tun.processors-per-channel: 4` 以提升多核 TUN 吞吐。
+
 ### `mode: "smart"`（可选 — 下载直连、服务代理）
 在 Xbox 兜底捕获规则之前，将以下域名限定为 `DIRECT`：
 - 游戏下载 CDN：`dlassets.xboxlive.com`、`assets1.xboxlive.com`、`assets2.xboxlive.com`、`xvcf1.xboxlive.com`、`xvcf2.xboxlive.com`、`tlu.dl.delivery.mp.microsoft.com`
@@ -117,8 +126,9 @@ ISP 下发的 IPv6 前缀可能动态变化，Xbox 也会轮换 SLAAC 临时地�
 2. **TCP 并发竞速 (`tcp_concurrent: true`)**：启用 `tcp-concurrent: true`，在多 IP 应答时并发发起连接并保留最快响应链路。
 3. **两阶段多集群测速与栈自迭代 (`benchmark.py` / 控制台「下载测速择优」)**：
    - 并发探测 AliDNS（含 ECS 区域提示）与 DNSPod 返回的 IPv4/IPv6 边缘节点，测量 TCP 握手与首包 TTFB；
-   - **第一阶段（资格赛）**：按 `(server, port)` 物理集群去重后从全量节点池筛选延迟最低的多集群候选节点（默认 `top_nodes=6`），与最佳 `smart` CDN 策略同场对比并记录 `samples_mbps`、`p50_mbps`、`min_mbps`；
-   - **第二阶段（TUN 协议栈 A/B 自迭代）**：在活跃下载时，对第一阶段胜出策略继续对比 `mixed` / `system` / `mips` 三种 `tun.stack`，保留持续平均带宽最高的组合；
+   - **第一阶段（资格赛）**：剔除订阅信息占位节点与高倍率节点，按 `(server, port)` 物理集群去重后将 `turbo_multi_line`（`Xbox-Turbo` 并发聚合）作为首选候选，与延迟最低的多集群单节点及最佳 `smart` CDN 策略同场对比；
+   - **爬坡感知等待（Ramp-Aware Wait）**：切换/断流后轮询等待 Xbox 恢复真实下载吞吐并完成 TCP `cwnd` 爬坡，再启动正式采样并记录 `samples_mbps`、`p50_mbps`、`min_mbps`；
+   - **第二阶段（TUN 协议栈 A/B 自迭代）**：在活跃下载时，对第一阶段胜出策略仅对比 `mixed` 与 `gvisor`（避免 macOS 转发场景下 `system` 栈冻结 LAN TCP），保留持续平均带宽最高的组合；
    - 自动将最佳策略写入 `data/config.local.json` 并热同步 Clash（`server.py` 通过 `mtime` 自动热加载配置变更），同时断开旧下载连接平滑切换。
 4. **高吞吐传输调优**：
    - **`anytls_disable_reuse: true`**：对 `type == "anytls"` 节点自动注入 `disable-reuse: true`，避免多条 Xbox Range 并发流挤在同一条外层 TLS 连接内形成队头阻塞；

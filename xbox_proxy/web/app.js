@@ -225,8 +225,14 @@ function renderStatus() {
   // Mode segmented toggle
   const mode = st.mode || cfg.mode || "global";
   $("mode-global").setAttribute("aria-pressed", String(mode === "global"));
+  $("mode-turbo").setAttribute("aria-pressed", String(mode === "turbo"));
   $("mode-smart").setAttribute("aria-pressed", String(mode === "smart"));
-  $("meta-mode").textContent = mode === "global" ? "global (100%)" : "smart (分流)";
+  const modeLabels = {
+    global: "global (100%)",
+    turbo: "turbo (聚合)",
+    smart: "smart (分流)",
+  };
+  $("meta-mode").textContent = modeLabels[mode] || mode;
 
   // Banners
   $("banner-fast-eth").hidden = !net.is_fast_ethernet_bottleneck;
@@ -386,6 +392,7 @@ function seedConfigForm(cfg) {
   $("cfg-tcp-concurrent").checked = cfg.tcp_concurrent !== false;
   $("cfg-anytls-disable-reuse").checked = cfg.anytls_disable_reuse !== false;
   $("cfg-tun-stack").value = cfg.tun_stack || "mixed";
+  $("cfg-turbo-max-nodes").value = cfg.turbo_max_nodes ?? 10;
 }
 
 function renderProxies() {
@@ -592,9 +599,11 @@ function renderBenchmark() {
         const dests = Array.isArray(r.remote_destinations)
           ? r.remote_destinations.slice(0, 3).join(", ")
           : String(r.remote_destinations || "--");
-        const modeTag = r.mode === "global"
-          ? `<span class="tag tag-v6">global</span>`
-          : `<span class="tag tag-v4">smart</span>`;
+        const modeTag = r.mode === "turbo"
+          ? `<span class="tag tag-udp-on">turbo</span>`
+          : r.mode === "global"
+            ? `<span class="tag tag-v6">global</span>`
+            : `<span class="tag tag-v4">smart</span>`;
         const statusTag = isWin
           ? `<span class="tag tag-udp-on">最佳</span>`
           : r.error
@@ -813,7 +822,12 @@ async function handleApplyClash(targetMode) {
     renderStatus();
     renderProxies();
     renderRules();
-    showToast(`已同步 Clash 规则（模式：${mode === "global" ? "全局代理 100%" : "智能分流"}）`, "ok");
+    const toastLabels = {
+      global: "全局代理 100%",
+      turbo: "多节点聚合 Turbo",
+      smart: "智能分流",
+    };
+    showToast(`已同步 Clash 规则（模式：${toastLabels[mode] || mode}）`, "ok");
   } catch (err) {
     showToast(`同步失败：${err.message}`, "err");
   } finally {
@@ -867,7 +881,7 @@ function bindEvents() {
   });
 
   // Routing mode toggle
-  [$("mode-global"), $("mode-smart")].forEach((btn) => {
+  [$("mode-global"), $("mode-turbo"), $("mode-smart")].forEach((btn) => {
     btn.addEventListener("click", () => {
       const nextMode = btn.dataset.mode;
       handleApplyClash(nextMode);
@@ -1174,6 +1188,7 @@ function bindEvents() {
       tcp_concurrent: $("cfg-tcp-concurrent").checked,
       anytls_disable_reuse: $("cfg-anytls-disable-reuse").checked,
       tun_stack: $("cfg-tun-stack").value,
+      turbo_max_nodes: Math.max(2, Math.min(32, parseInt($("cfg-turbo-max-nodes").value, 10) || 10)),
     };
 
     try {

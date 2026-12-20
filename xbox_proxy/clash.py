@@ -24,8 +24,122 @@ from .config import (
 )
 
 XBOX_GROUP_NAME = "Xbox"
+XBOX_TURBO_GROUP_NAME = "Xbox-Turbo"
 SCRIPT_BEGIN_MARKER = "/* BEGIN XBOX-PROXY */"
 SCRIPT_END_MARKER = "/* END XBOX-PROXY */"
+
+_EXCLUDED_PROXY_SUBSTRINGS: tuple[str, ...] = (
+    "剩余",
+    "流量",
+    "到期",
+    "过期",
+    "官网",
+    "网址",
+    "地址",
+    "重置",
+    "套餐",
+    "群",
+    "频道",
+    "通知",
+    "公告",
+    "expire",
+    "traffic",
+    "website",
+    "plan",
+)
+
+_HIGH_MULTIPLIER_RE = re.compile(
+    r"(?i)(?:^|[^0-9.])([2-9]\d*|[1-9]\.[5-9])\s*(?:x|倍)|高倍"
+)
+
+_REGION_PRIORITY_KEYWORDS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (0, ("hk", "hong kong", "hongkong", "香港", "深港", "沪港")),
+    (1, ("tw", "taiwan", "台湾", "台北", "台")),
+    (2, ("sg", "singapore", "新加坡", "狮城")),
+    (3, ("jp", "japan", "日本", "东京", "大阪")),
+)
+
+
+def is_excluded_auto_proxy(name: str) -> bool:
+    """Return True for subscription info banners or high-multiplier nodes."""
+    if not isinstance(name, str) or not name.strip():
+        return True
+    lowered = name.strip().lower()
+    if any(tok in lowered for tok in _EXCLUDED_PROXY_SUBSTRINGS):
+        return True
+    if _HIGH_MULTIPLIER_RE.search(name):
+        return True
+    return False
+
+
+def _region_rank(name: str) -> int:
+    low = (name or "").lower()
+    for rank, keys in _REGION_PRIORITY_KEYWORDS:
+        if any(k in low for k in keys):
+            return rank
+    return 99
+
+
+def select_turbo_proxy_names(
+    raw_cfg: dict[str, Any],
+    app_cfg: AppConfig,
+    delay_map: dict[str, int] | None = None,
+) -> list[str]:
+    """Select distinct low-latency, non-dummy, low-multiplier proxies for Xbox-Turbo."""
+    max_nodes = max(2, min(32, int(getattr(app_cfg, "turbo_max_nodes", 10) or 10)))
+    max_delay = max(20, min(500, int(getattr(app_cfg, "turbo_max_delay_ms", 80) or 80)))
+    delays = delay_map or {}
+
+    candidates: list[dict[str, Any]] = []
+    for p in raw_cfg.get("proxies") or []:
+        if not isinstance(p, dict):
+            continue
+        name = str(p.get("name") or "").strip()
+        if not name or is_excluded_auto_proxy(name):
+            continue
+        server = str(p.get("server") or "").strip().lower()
+        try:
+            port = int(p.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        sni = str(p.get("servername") or p.get("sni") or "").strip().lower()
+        endpoint_key = (server, port, sni) if server else (name, 0, "")
+        raw_d = delays.get(name)
+        delay = int(raw_d) if isinstance(raw_d, (int, float)) and raw_d > 0 else 0
+        candidates.append(
+            {
+                "name": name,
+                "key": endpoint_key,
+                "delay": delay,
+                "region": _region_rank(name),
+            }
+        )
+
+    if not candidates:
+        return ["DIRECT"]
+
+    has_delays = any(c["delay"] > 0 for c in candidates)
+    if has_delays:
+        fast = [c for c in candidates if 0 < c["delay"] <= max_delay]
+        fast.sort(key=lambda c: (c["delay"], c["region"], c["name"]))
+        others = [c for c in candidates if c not in fast]
+        others.sort(key=lambda c: (0 if c["delay"] > 0 else 1, c["delay"] if c["delay"] > 0 else 999999, c["region"], c["name"]))
+        # Only fall back to slower nodes if we didn't find enough within max_delay
+        ordered = fast if len(fast) >= 2 else [*fast, *others]
+    else:
+        ordered = sorted(candidates, key=lambda c: (c["region"], c["name"]))
+
+    selected: list[str] = []
+    seen_endpoints: set[tuple[str, int, str]] = set()
+    for item in ordered:
+        if len(selected) >= max_nodes:
+            break
+        if item["key"] in seen_endpoints:
+            continue
+        seen_endpoints.add(item["key"])
+        selected.append(item["name"])
+
+    return selected or ["DIRECT"]
 
 XBOX_FAKE_IP_FILTER: tuple[str, ...] = (
     "+.msftconnecttest.com",
@@ -395,7 +509,18 @@ def build_xbox_rules(app_cfg: AppConfig) -> list[str]:
                 f"AND,((SRC-IP-CIDR,{cidr}),(NETWORK,udp),(DST-PORT,443)),REJECT"
             )
 
-    # 3) In smart mode, scope Xbox CDN/NCSI/NTP/Teredo DIRECT rules strictly to Xbox sources
+    # 3) In turbo mode, stripe Xbox CDN/:80 downloads across Xbox-Turbo round-robin
+    if app_cfg.mode == "turbo" and src_cidrs:
+        for cidr in src_cidrs:
+            for suffix in XBOX_CDN_DIRECT_SUFFIXES:
+                rules.append(
+                    f"AND,((SRC-IP-CIDR,{cidr}),(DOMAIN-SUFFIX,{suffix})),{XBOX_TURBO_GROUP_NAME}"
+                )
+            rules.append(
+                f"AND,((SRC-IP-CIDR,{cidr}),(NETWORK,tcp),(DST-PORT,80)),{XBOX_TURBO_GROUP_NAME}"
+            )
+
+    # 4) In smart mode, scope Xbox CDN/NCSI/NTP/Teredo DIRECT rules strictly to Xbox sources
     if app_cfg.mode == "smart" and src_cidrs:
         for cidr in src_cidrs:
             for suffix in XBOX_SMART_DIRECT_SUFFIXES:
@@ -403,7 +528,7 @@ def build_xbox_rules(app_cfg: AppConfig) -> list[str]:
                     f"AND,((SRC-IP-CIDR,{cidr}),(DOMAIN-SUFFIX,{suffix})),DIRECT"
                 )
 
-    # 4) Catch-all dual-stack rules routing all remaining Xbox IPv4 + IPv6 to Xbox group
+    # 5) Catch-all dual-stack rules routing all remaining Xbox IPv4 + IPv6 to Xbox group
     for cidr in src_cidrs:
         rules.append(f"SRC-IP-CIDR,{cidr},{XBOX_GROUP_NAME},no-resolve")
 
@@ -418,14 +543,22 @@ def is_xbox_rule(rule_str: str, app_cfg: AppConfig | None = None) -> bool:
     if not s:
         return False
 
-    # Any catch-all rule targeting the Xbox group
+    # Any catch-all rule targeting the Xbox or Xbox-Turbo group
     if s.startswith("SRC-IP-CIDR,") and (
-        s.endswith(f",{XBOX_GROUP_NAME},no-resolve") or s.endswith(f",{XBOX_GROUP_NAME}")
+        s.endswith(f",{XBOX_GROUP_NAME},no-resolve")
+        or s.endswith(f",{XBOX_GROUP_NAME}")
+        or s.endswith(f",{XBOX_TURBO_GROUP_NAME},no-resolve")
+        or s.endswith(f",{XBOX_TURBO_GROUP_NAME}")
     ):
         return True
 
     if s.startswith("AND,((SRC-IP-CIDR,"):
-        if s.endswith(f",{XBOX_GROUP_NAME}") or s.endswith(f",{XBOX_GROUP_NAME},no-resolve"):
+        if (
+            s.endswith(f",{XBOX_GROUP_NAME}")
+            or s.endswith(f",{XBOX_GROUP_NAME},no-resolve")
+            or s.endswith(f",{XBOX_TURBO_GROUP_NAME}")
+            or s.endswith(f",{XBOX_TURBO_GROUP_NAME},no-resolve")
+        ):
             return True
         if "(NETWORK,udp),(DST-PORT,443)" in s and (
             s.endswith(",REJECT") or s.endswith(",REJECT-DROP")
@@ -490,7 +623,9 @@ def _build_xbox_group_proxies(raw_cfg: dict[str, Any]) -> list[str]:
     existing_groups = [
         g.get("name")
         for g in (raw_cfg.get("proxy-groups") or [])
-        if isinstance(g, dict) and isinstance(g.get("name"), str) and g.get("name") != XBOX_GROUP_NAME
+        if isinstance(g, dict)
+        and isinstance(g.get("name"), str)
+        and g.get("name") not in (XBOX_GROUP_NAME, XBOX_TURBO_GROUP_NAME)
     ]
     preferred: list[str] = []
     for name in _PREFERRED_GROUPS:
@@ -529,7 +664,11 @@ def _clean_cdn_hosts(raw_hosts: Any) -> dict[str, str]:
     return cleaned
 
 
-def transform_mihomo_config(raw_cfg: dict[str, Any], app_cfg: AppConfig) -> dict[str, Any]:
+def transform_mihomo_config(
+    raw_cfg: dict[str, Any],
+    app_cfg: AppConfig,
+    delay_map: dict[str, int] | None = None,
+) -> dict[str, Any]:
     """Idempotently transform a Mihomo YAML config dict for dual-stack Xbox proxying."""
     cfg = copy.deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
     cfg["allow-lan"] = True
@@ -580,6 +719,7 @@ def transform_mihomo_config(raw_cfg: dict[str, Any], app_cfg: AppConfig) -> dict
     tun_stack = _normalize_tun_stack(getattr(app_cfg, "tun_stack", ""))
     if tun_stack:
         tun["stack"] = tun_stack
+    tun["processors-per-channel"] = 4
 
     # AnyTLS parallel stream unlock (disable outer TLS multiplexing across concurrent streams)
     if getattr(app_cfg, "anytls_disable_reuse", True) and isinstance(cfg.get("proxies"), list):
@@ -625,6 +765,26 @@ def transform_mihomo_config(raw_cfg: dict[str, Any], app_cfg: AppConfig) -> dict
     else:
         groups.insert(0, xbox_group)
 
+    # Xbox-Turbo round-robin load-balance group for multi-line CDN striping
+    turbo_proxies = select_turbo_proxy_names(cfg, app_cfg, delay_map=delay_map)
+    turbo_group = {
+        "name": XBOX_TURBO_GROUP_NAME,
+        "type": "load-balance",
+        "strategy": "round-robin",
+        "url": "https://www.gstatic.com/generate_204",
+        "interval": 120,
+        "lazy": False,
+        "proxies": turbo_proxies,
+    }
+    turbo_idx = next(
+        (i for i, g in enumerate(groups) if isinstance(g, dict) and g.get("name") == XBOX_TURBO_GROUP_NAME),
+        -1,
+    )
+    if turbo_idx >= 0:
+        groups[turbo_idx] = turbo_group
+    else:
+        groups.insert(1, turbo_group)
+
     # Prepend dual-stack Xbox rules cleanly (idempotent)
     existing_rules = [str(r) for r in (cfg.get("rules") or []) if r]
     cleaned_rules = [r for r in existing_rules if not is_xbox_rule(r, app_cfg)]
@@ -644,7 +804,11 @@ def remove_script_js(existing_js: str) -> str:
     return (stripped + "\n") if stripped else ""
 
 
-def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
+def inject_script_js(
+    existing_js: str,
+    app_cfg: AppConfig,
+    delay_map: dict[str, int] | None = None,
+) -> str:
     """Idempotently inject dual-stack Xbox mutation logic into Clash Verge Script.js."""
     base = remove_script_js(existing_js).rstrip()
     xbox_rules_json = json.dumps(build_xbox_rules(app_cfg), ensure_ascii=False, indent=4)
@@ -677,11 +841,18 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
     skip_domains_json = json.dumps(list(XBOX_SNIFFER_SKIP_DOMAINS), ensure_ascii=False)
     anytls_disable_reuse_json = json.dumps(bool(getattr(app_cfg, "anytls_disable_reuse", True)))
     tun_stack_json = json.dumps(_normalize_tun_stack(getattr(app_cfg, "tun_stack", "")))
+    turbo_max_nodes_json = json.dumps(max(2, min(32, int(getattr(app_cfg, "turbo_max_nodes", 10) or 10))))
+    excluded_substrings_json = json.dumps(list(_EXCLUDED_PROXY_SUBSTRINGS), ensure_ascii=False)
+    turbo_delay_hint_json = json.dumps(
+        {k: int(v) for k, v in (delay_map or {}).items() if isinstance(v, (int, float)) and v > 0},
+        ensure_ascii=False,
+    )
 
     block = f"""{SCRIPT_BEGIN_MARKER}
 (function () {{
   const prevMain = typeof main === "function" ? main : null;
   const xboxGroupName = {json.dumps(XBOX_GROUP_NAME)};
+  const xboxTurboGroupName = {json.dumps(XBOX_TURBO_GROUP_NAME)};
   const xboxRules = {xbox_rules_json};
   const xboxFakeIp = {fake_ip_json};
   const xboxHijack = ["any:53", "tcp://any:53"];
@@ -690,6 +861,9 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
   const tcpConcurrent = {tcp_concurrent_json};
   const anytlsDisableReuse = {anytls_disable_reuse_json};
   const tunStack = {tun_stack_json};
+  const turboMaxNodes = {turbo_max_nodes_json};
+  const excludedSubstrings = {excluded_substrings_json};
+  const delayHints = {turbo_delay_hint_json};
   const cdnDohPolicy = {cdn_doh_policy_json};
   const cdnSuffixes = {cdn_suffixes_json};
   const cdnDohServers = {cdn_doh_json};
@@ -711,14 +885,33 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
     return suffixes.some((s) => h === s || h.endsWith("." + s));
   }}
 
+  function isExcludedProxy(name) {{
+    const raw = String(name || "").trim();
+    if (!raw) return true;
+    const low = raw.toLowerCase();
+    if (excludedSubstrings.some((t) => low.indexOf(t) >= 0)) return true;
+    if (/(?:^|[^0-9.])([2-9]\\d*|[1-9]\\.[5-9])\\s*(?:x|倍)|高倍/i.test(raw)) return true;
+    return false;
+  }}
+
   function isXboxRule(r) {{
     if (typeof r !== "string") return false;
     const s = r.trim();
-    if (s.startsWith("SRC-IP-CIDR,") && (s.endsWith("," + xboxGroupName + ",no-resolve") || s.endsWith("," + xboxGroupName))) {{
+    if (s.startsWith("SRC-IP-CIDR,") && (
+      s.endsWith("," + xboxGroupName + ",no-resolve") ||
+      s.endsWith("," + xboxGroupName) ||
+      s.endsWith("," + xboxTurboGroupName + ",no-resolve") ||
+      s.endsWith("," + xboxTurboGroupName)
+    )) {{
       return true;
     }}
     if (s.startsWith("AND,((SRC-IP-CIDR,")) {{
-      if (s.endsWith("," + xboxGroupName) || s.endsWith("," + xboxGroupName + ",no-resolve")) return true;
+      if (
+        s.endsWith("," + xboxGroupName) ||
+        s.endsWith("," + xboxGroupName + ",no-resolve") ||
+        s.endsWith("," + xboxTurboGroupName) ||
+        s.endsWith("," + xboxTurboGroupName + ",no-resolve")
+      ) return true;
       if (s.indexOf("(NETWORK,udp),(DST-PORT,443)") >= 0 && (s.endsWith(",REJECT") || s.endsWith(",REJECT-DROP"))) {{
         if (ulaPrefix && s.indexOf("SRC-IP-CIDR," + ulaPrefix) >= 0) return true;
         if (xboxIp && s.indexOf("SRC-IP-CIDR," + xboxIp + "/32") >= 0) return true;
@@ -790,6 +983,7 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
     if (tunStack) {{
       cfg.tun["stack"] = tunStack;
     }}
+    cfg.tun["processors-per-channel"] = 4;
 
     if (anytlsDisableReuse && Array.isArray(cfg.proxies)) {{
       for (const p of cfg.proxies) {{
@@ -818,7 +1012,7 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
     cfg["proxy-groups"] = Array.isArray(cfg["proxy-groups"]) ? cfg["proxy-groups"] : [];
     const existingGroupNames = cfg["proxy-groups"]
       .map((g) => (g && typeof g.name === "string" ? g.name : ""))
-      .filter((n) => n && n !== xboxGroupName);
+      .filter((n) => n && n !== xboxGroupName && n !== xboxTurboGroupName);
     const orderedGroups = [
       ...preferredGroups.filter((n) => existingGroupNames.indexOf(n) >= 0),
       ...existingGroupNames.filter((n) => ["DIRECT", "REJECT", "REJECT-DROP", "PASS"].indexOf(n) < 0),
@@ -837,6 +1031,43 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
       cfg["proxy-groups"][idx] = xboxGroup;
     }} else {{
       cfg["proxy-groups"].unshift(xboxGroup);
+    }}
+
+    // Build Xbox-Turbo round-robin group (distinct endpoints, no dummy/high-multiplier nodes)
+    const turboCands = (cfg.proxies || [])
+      .filter((p) => p && typeof p.name === "string" && !isExcludedProxy(p.name))
+      .map((p) => ({{
+        name: p.name,
+        key: String(p.server || "").toLowerCase() + ":" + String(p.port || 0) + ":" + String(p.servername || p.sni || "").toLowerCase(),
+        delay: delayHints[p.name] || 0,
+      }}));
+    turboCands.sort((a, b) => {{
+      const da = a.delay > 0 ? a.delay : 999999;
+      const db = b.delay > 0 ? b.delay : 999999;
+      return da - db;
+    }});
+    const turboProxies = [];
+    const seenEp = new Set();
+    for (const c of turboCands) {{
+      if (turboProxies.length >= turboMaxNodes) break;
+      if (seenEp.has(c.key)) continue;
+      seenEp.add(c.key);
+      turboProxies.push(c.name);
+    }}
+    const turboGroup = {{
+      name: xboxTurboGroupName,
+      type: "load-balance",
+      strategy: "round-robin",
+      url: "https://www.gstatic.com/generate_204",
+      interval: 120,
+      lazy: false,
+      proxies: turboProxies.length ? turboProxies : ["DIRECT"],
+    }};
+    const tIdx = cfg["proxy-groups"].findIndex((g) => g && g.name === xboxTurboGroupName);
+    if (tIdx >= 0) {{
+      cfg["proxy-groups"][tIdx] = turboGroup;
+    }} else {{
+      cfg["proxy-groups"].splice(1, 0, turboGroup);
     }}
 
     const existingRules = Array.isArray(cfg.rules) ? cfg.rules : [];
@@ -1051,6 +1282,8 @@ def flush_xbox_cdn_connections(
         should_close = False
         if force_all_cdn:
             should_close = is_cdn_or_http80
+        elif app_cfg.mode == "turbo":
+            should_close = is_cdn_or_http80 and (XBOX_TURBO_GROUP_NAME not in chains)
         elif app_cfg.mode == "smart":
             should_close = is_cdn_or_http80 and first_chain != "DIRECT"
         else:
@@ -1077,15 +1310,37 @@ def flush_xbox_cdn_connections(
     return closed
 
 
+def _extract_delay_map(proxies_payload: dict[str, Any]) -> dict[str, int]:
+    delays: dict[str, int] = {}
+    for name, info in (proxies_payload.get("proxies") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        history = info.get("history") or []
+        if history and isinstance(history[-1], dict):
+            val = history[-1].get("delay")
+            if isinstance(val, (int, float)) and val > 0:
+                delays[str(name)] = int(val)
+    return delays
+
+
 def apply_clash_integration(
     app_cfg: AppConfig,
     client: MihomoClient | None = None,
+    delay_map: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Persist Clash Verge Rev scripts/DNS settings and hot-reload Mihomo in-memory."""
     verge_dir = _resolve_clash_verge_dir(app_cfg)
     mihomo = client or MihomoClient.from_config(app_cfg)
     warnings: list[str] = []
     meta = _load_backup_meta()
+
+    # Harvest cached proxy delay history from Mihomo if caller didn't pass delay_map
+    eff_delay_map: dict[str, int] = dict(delay_map or {})
+    if not eff_delay_map:
+        try:
+            eff_delay_map = _extract_delay_map(mihomo.get_proxies())
+        except MihomoError:
+            eff_delay_map = {}
 
     script_updated = False
     profile_script_updated = False
@@ -1103,7 +1358,7 @@ def apply_clash_integration(
         else:
             existing_text = ""
         meta["global_script_path"] = str(global_script)
-        atomic_write_text(global_script, inject_script_js(existing_text, app_cfg), mode=0o644)
+        atomic_write_text(global_script, inject_script_js(existing_text, app_cfg, delay_map=eff_delay_map), mode=0o644)
         script_updated = True
     else:
         warnings.append(f"Clash Verge profiles dir not found: {verge_dir / 'profiles'}")
@@ -1121,7 +1376,7 @@ def apply_clash_integration(
         _backup_once(sp, bak_name)
         profile_script_backups[bak_name] = str(sp)
         existing_text = sp.read_text(encoding="utf-8")
-        atomic_write_text(sp, inject_script_js(existing_text, app_cfg), mode=0o644)
+        atomic_write_text(sp, inject_script_js(existing_text, app_cfg, delay_map=eff_delay_map), mode=0o644)
         updated_profile_scripts += 1
     if profile_script_backups:
         meta["profile_script_backups"] = profile_script_backups
@@ -1142,7 +1397,7 @@ def apply_clash_integration(
         meta["clash_verge_yaml_path"] = str(cv_yaml_path)
         try:
             raw_cfg = yaml.safe_load(cv_yaml_path.read_text(encoding="utf-8")) or {}
-            transformed = transform_mihomo_config(raw_cfg, app_cfg)
+            transformed = transform_mihomo_config(raw_cfg, app_cfg, delay_map=eff_delay_map)
             dumped = yaml.safe_dump(transformed, sort_keys=False, allow_unicode=True)
             mihomo.reload_config_payload(dumped)
             reloaded = True
@@ -1150,6 +1405,15 @@ def apply_clash_integration(
             xbox_info = (proxies_data.get("proxies") or {}).get(XBOX_GROUP_NAME)
             if isinstance(xbox_info, dict):
                 xbox_group_now = xbox_info.get("now")
+                # Auto-switch away from excluded subscription info dummy banners
+                if xbox_group_now and is_excluded_auto_proxy(xbox_group_now):
+                    turbo_choices = select_turbo_proxy_names(raw_cfg, app_cfg, delay_map=eff_delay_map)
+                    if turbo_choices and turbo_choices[0] != "DIRECT":
+                        try:
+                            mihomo.select_proxy(XBOX_GROUP_NAME, turbo_choices[0])
+                            xbox_group_now = turbo_choices[0]
+                        except MihomoError:
+                            pass
             try:
                 flushed_connections = flush_xbox_cdn_connections(mihomo, app_cfg, force_all_cdn=False)
             except MihomoError as exc:
@@ -1458,7 +1722,7 @@ def extract_xbox_rules(
         payload = str(item.get("payload") or "")
         proxy = str(item.get("proxy") or "")
 
-        relevant = proxy == XBOX_GROUP_NAME
+        relevant = proxy in (XBOX_GROUP_NAME, XBOX_TURBO_GROUP_NAME)
         if not relevant and r_type == "AND":
             if (
                 (v4 and f"{v4}/32" in payload)

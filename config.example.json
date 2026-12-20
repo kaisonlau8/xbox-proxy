@@ -28,6 +28,8 @@
   "cdn_hosts": {},
   "anytls_disable_reuse": true,
   "tun_stack": "mixed",
+  "turbo_max_nodes": 10,
+  "turbo_max_delay_ms": 80,
   "listen_host": "127.0.0.1",
   "listen_port": 9640,
   "mihomo_socket": "/var/run/clash-verge-service/users/501/verge-mihomo.sock",

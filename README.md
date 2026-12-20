@@ -10,8 +10,9 @@
 
 - **完整双栈透明代理 (IPv4 + IPv6)**：无需在 Xbox 上折腾不支持的代理设置，IPv4 走手动旁路由网关 + `dns-hijack`，IPv6 通过单播 RFC 4861/4191/8106 ICMPv6 RA + 专属 ULA 前缀（`fd58:626f:7836::/64`）与动态 NDP `/128` 同步全量接管。
 - **零侵入 Clash Verge Rev 集成**：通过 Unix socket 热加载 `PUT /configs?force=true` 立即生效，同时在 `Script.js` 中使用标记块安全持久化（不破坏既有规则），支持一键还原原始备份。
-- **两种路由模式**：
+- **三种路由模式**：
   - `global`（默认）：Xbox 全部 IPv4 与 IPv6 流量 100% 走 `Xbox` 策略组（仅保留局域网/链路本地直连安全守卫）。
+  - `turbo`（多节点聚合加速）：通过 `Xbox-Turbo`（Mihomo `load-balance` `round-robin`）将 Xbox 多条无状态 HTTP `:80` / CDN 下载流分摊至多个低延迟、非占位符、低倍率物理端点并发拉流，同时保持登录、商店、Teredo `UDP 3544` 和 YouTube `:443` 粘性锁定在 `Xbox` 主节点。
   - `smart`（可选）：将 Xbox 游戏下载 CDN 与 NCSI/NTP/Teredo 探测分流至 `DIRECT`，商店/登录/联机等走 `Xbox` 策略组。
 - **实时可视化控制台 (`127.0.0.1:9640`)**：基于 SSE 实时推送双栈转发拓扑、60 秒吞吐折线图、节点延迟测速与一键切换、IPv4/IPv6 连接筛选与断开、规则命中计数、复制式 Xbox 配置卡片及诊断清单。
 - **一键回滚**：停止守护进程时会发送 `lifetime=0` 的撤回 RA，清除 ULA 别名与 `pf` anchor，恢复系统 `sysctl` 参数。
@@ -104,8 +105,8 @@ sudo ./bin/xbox-proxy gateway-up
 |---|---|---|
 | `./bin/xbox-proxy discover` | 否 | 扫描默认网卡、ARP/NDP、Clash socket 并写入 `data/config.local.json` |
 | `./bin/xbox-proxy status [--json]` | 否 | 输出当前双栈网关、RA、Mihomo 状态摘要 |
-| `./bin/xbox-proxy apply-clash --mode global\|smart` | 否 | 备份并同步 Clash Verge `Script.js` 与热加载 Mihomo |
-| `./bin/xbox-proxy benchmark [--duration 8] [--warmup 2] [--top-nodes 6] [--no-stack-tune] [--json]` | 否 | 探测 CDN 边缘并对多集群代理节点与 `tun.stack` 执行两阶段测速择优 |
+| `./bin/xbox-proxy apply-clash --mode global\|turbo\|smart` | 否 | 备份并同步 Clash Verge 所有 `script` 文件与热加载 Mihomo |
+| `./bin/xbox-proxy benchmark [--duration 10] [--top-nodes 4] [--no-stack-tune] [--json]` | 否 | 探测 CDN 边缘并对比 `turbo` 多线聚合、单节点与 `mixed`/`gvisor` 栈 |
 | `./bin/xbox-proxy restore-clash` | 否 | 还原 `data/backups/` 中的原始 Clash 配置并热加载 |
 | `./bin/xbox-proxy serve [--host 127.0.0.1] [--port 9640] [--daemon\|--stop]` | 否 | 启停本地实时可视化控制台 |
 | `sudo ./bin/xbox-proxy gateway-up` | 是 | 开启内核转发、ULA 别名、`pf` NAT 与单播 IPv6 RA 守护进程 |

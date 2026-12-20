@@ -10,7 +10,7 @@ from unittest import mock
 
 import pytest
 
-from xbox_proxy.config import BENCHMARK_STATE_PATH, AppConfig, is_redacted_mac, normalize_mac
+from xbox_proxy.config import BENCHMARK_STATE_PATH, VALID_MODES, AppConfig, is_redacted_mac, normalize_mac
 from xbox_proxy.detector import (
     _parse_ifconfig,
     _parse_networksetup_mac,
@@ -84,6 +84,17 @@ def test_app_config_lan_cidr_and_roundtrip() -> None:
     assert AppConfig.from_dict({"tun_stack": "invalid"}).tun_stack == "mixed"
     assert AppConfig.from_dict({"tun_stack": ""}).tun_stack == ""
     assert AppConfig.from_dict({"anytls_disable_reuse": False}).anytls_disable_reuse is False
+    assert VALID_MODES == ("global", "turbo", "smart")
+    assert reloaded.turbo_max_nodes == 10
+    assert reloaded.turbo_max_delay_ms == 80
+    assert AppConfig.from_dict({"mode": "TURBO"}).mode == "turbo"
+    assert AppConfig.from_dict({"mode": "bogus"}).mode == "global"
+    assert AppConfig.from_dict({"turbo_max_nodes": 1}).turbo_max_nodes == 2
+    assert AppConfig.from_dict({"turbo_max_nodes": 99}).turbo_max_nodes == 32
+    assert AppConfig.from_dict({"turbo_max_nodes": "bad"}).turbo_max_nodes == 10
+    assert AppConfig.from_dict({"turbo_max_delay_ms": 5}).turbo_max_delay_ms == 20
+    assert AppConfig.from_dict({"turbo_max_delay_ms": 9999}).turbo_max_delay_ms == 500
+    assert AppConfig.from_dict({"turbo_max_delay_ms": "bad"}).turbo_max_delay_ms == 80
 
 
 def test_build_pio_layout() -> None:

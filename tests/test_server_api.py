@@ -243,6 +243,17 @@ def test_api_status_proxies_connections_rules_and_sse(server_env) -> None:
             bad_stack = await tc.post("/api/config", json={"tun_stack": "invalid_stack"})
             assert bad_stack.status == 400
 
+            turbo_upd = await (await tc.post(
+                "/api/config",
+                json={"mode": "turbo", "turbo_max_nodes": 12, "turbo_max_delay_ms": 60},
+            )).json()
+            assert turbo_upd["mode"] == "turbo"
+            assert turbo_upd["config"]["turbo_max_nodes"] == 12
+            assert turbo_upd["config"]["turbo_max_delay_ms"] == 60
+
+            bad_mode = await tc.post("/api/config", json={"mode": "invalid_mode"})
+            assert bad_mode.status == 400
+
             # POST /api/gateway/up & down (mocked osascript, no popup!)
             up = await (await tc.post("/api/gateway/up")).json()
             assert up["ok"] is True

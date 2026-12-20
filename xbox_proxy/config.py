@@ -24,6 +24,7 @@ BENCHMARK_STATE_PATH = DATA_DIR / "benchmark_state.json"
 _MAC_SPLIT_RE = re.compile(r"[:\-]")
 REDACTED_MAC = "02:00:00:00:00:00"
 VALID_TUN_STACKS = frozenset({"mixed", "system", "gvisor", "mips", ""})
+VALID_MODES = ("global", "turbo", "smart")
 
 
 def normalize_mac(mac: str) -> str:
@@ -75,6 +76,8 @@ class AppConfig:
     cdn_hosts: dict[str, str] = field(default_factory=dict)
     anytls_disable_reuse: bool = True
     tun_stack: str = "mixed"
+    turbo_max_nodes: int = 10
+    turbo_max_delay_ms: int = 80
     listen_host: str = "127.0.0.1"
     listen_port: int = 9640
     mihomo_socket: str = ""
@@ -83,8 +86,8 @@ class AppConfig:
     clash_verge_dir: str = ""
 
     def __post_init__(self) -> None:
-        if self.mode not in ("global", "smart"):
-            self.mode = "global"
+        mode = str(self.mode or "").strip().lower()
+        self.mode = mode if mode in VALID_MODES else "global"
         self.mac_ether = normalize_mac(self.mac_ether)
         self.xbox_mac = normalize_mac(self.xbox_mac)
         if self.mac_ll6:
@@ -100,6 +103,16 @@ class AppConfig:
             self.dns_v4 = ["223.5.5.5", "119.29.29.29"]
         stack = str(self.tun_stack or "").strip().lower()
         self.tun_stack = stack if stack in VALID_TUN_STACKS else "mixed"
+        try:
+            nodes_val = int(self.turbo_max_nodes)
+        except (TypeError, ValueError):
+            nodes_val = 10
+        self.turbo_max_nodes = max(2, min(32, nodes_val))
+        try:
+            delay_val = int(self.turbo_max_delay_ms)
+        except (TypeError, ValueError):
+            delay_val = 80
+        self.turbo_max_delay_ms = max(20, min(500, delay_val))
         cleaned_hosts: dict[str, str] = {}
         if isinstance(self.cdn_hosts, dict):
             for k, v in self.cdn_hosts.items():
