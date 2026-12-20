@@ -14,6 +14,8 @@ from xbox_proxy.config import AppConfig, is_redacted_mac, normalize_mac
 from xbox_proxy.detector import (
     _parse_ifconfig,
     _parse_networksetup_mac,
+    detect_environment,
+    has_arp_entry_for_ip,
     is_pid_alive,
     parse_arp_for_ip,
     parse_ndp_for_mac,
@@ -194,3 +196,61 @@ def test_redacted_mac_filtering_and_fallback() -> None:
     assert _resolve_usable_mac("02:00:00:00:00:00", "00:53:00:aa:bb:01") == "00:53:00:aa:bb:01"
     assert _resolve_usable_mac("02:00:00:00:00:00", "2:0:0:0:0:0") == ""
     assert _resolve_usable_mac("00:53:00:aa:bb:01", "02:00:00:00:00:00") == "00:53:00:aa:bb:01"
+
+
+def test_has_arp_entry_and_ra_daemon_ll6_fallback() -> None:
+    arp_redacted = "? (192.168.1.103) at 2:0:0:0:0:0 on en0 ifscope [ethernet]\n"
+    arp_incomplete = "? (192.168.1.103) at (incomplete) on en0 ifscope [ethernet]\n"
+    arp_bcast = "? (192.168.1.255) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]\n"
+    assert has_arp_entry_for_ip(arp_redacted, "192.168.1.103") is True
+    assert has_arp_entry_for_ip(arp_incomplete, "192.168.1.103") is False
+    assert has_arp_entry_for_ip(arp_bcast, "192.168.1.255") is False
+    assert has_arp_entry_for_ip(arp_redacted, "192.168.1.200") is False
+
+    def fake_run(argv: list[str], timeout: float = 3.0) -> tuple[int, str, str]:
+        if argv[:2] == ["arp", "-an"]:
+            return 0, arp_redacted, ""
+        if argv[:2] == ["ndp", "-an"]:
+            return 0, "", ""
+        if argv[:3] == ["route", "-n", "get"]:
+            return 0, "   gateway: 192.168.1.1\n interface: en0\n", ""
+        if argv[:1] == ["ifconfig"]:
+            return (
+                0,
+                "en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n"
+                "\tether 02:00:00:00:00:00\n"
+                "\tinet 192.168.1.10 netmask 0xffffff00 broadcast 192.168.1.255\n"
+                "\tinet6 fe80::1234%en0 prefixlen 64 scopeid 0x6\n"
+                "\tmedia: autoselect (1000baseT <full-duplex>)\n",
+                "",
+            )
+        if argv[:1] == ["networksetup"]:
+            return (
+                0,
+                "Hardware Port: Ethernet\nDevice: en0\nEthernet Address: 00:53:00:aa:bb:01\n",
+                "",
+            )
+        return 0, "0\n", ""
+
+    cfg = AppConfig(iface="en0", xbox_ip="192.168.1.103", xbox_mac="00:53:00:aa:bb:cc")
+    with mock.patch("xbox_proxy.detector._run_cmd", side_effect=fake_run), mock.patch(
+        "xbox_proxy.detector.get_ra_daemon_status",
+        return_value={"running": True, "target_ll6": "fe80::5678%en0"},
+    ):
+        res = detect_environment(cfg, active_probe=False)
+
+    assert res["network"]["xbox_arp_present"] is True
+    assert res["network"]["xbox_ndp_present"] is True
+    assert res["config_updates"]["xbox_ll6"] == "fe80::5678"
+    assert res["config_updates"]["mac_ether"] == "00:53:00:aa:bb:01"
+    assert "xbox_mac" not in res["config_updates"]
+
+    # When ra_daemon is NOT running, fallback does not trigger
+    with mock.patch("xbox_proxy.detector._run_cmd", side_effect=fake_run), mock.patch(
+        "xbox_proxy.detector.get_ra_daemon_status",
+        return_value={"running": False, "target_ll6": "fe80::5678"},
+    ):
+        res_stopped = detect_environment(cfg, active_probe=False)
+    assert res_stopped["network"]["xbox_arp_present"] is True
+    assert res_stopped["network"]["xbox_ndp_present"] is False
+    assert "xbox_ll6" not in res_stopped["config_updates"]

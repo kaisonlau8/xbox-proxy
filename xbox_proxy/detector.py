@@ -165,6 +165,22 @@ def _parse_ifconfig(iface: str, ula_gw: str) -> dict[str, Any]:
     return info
 
 
+def has_arp_entry_for_ip(arp_text: str, target_ip: str) -> bool:
+    """Return True if target_ip has a non-incomplete ARP entry (even if MAC is redacted)."""
+    if not target_ip or not arp_text:
+        return False
+    pattern = re.compile(
+        rf"\({re.escape(target_ip)}\)\s+at\s+(\S+)",
+    )
+    for line in arp_text.splitlines():
+        m = pattern.search(line)
+        if m:
+            mac = m.group(1).strip().lower()
+            if mac not in ("(incomplete)", "ff:ff:ff:ff:ff:ff"):
+                return True
+    return False
+
+
 def parse_arp_for_ip(arp_text: str, target_ip: str) -> str:
     """Parse `arp -an` output and return normalized MAC for target_ip if present."""
     if not target_ip:
@@ -258,12 +274,23 @@ def detect_environment(cfg: AppConfig, active_probe: bool = False) -> dict[str, 
 
     _, arp_out, _ = _run_cmd(["arp", "-an"], timeout=2.0)
     xbox_mac = parse_arp_for_ip(arp_out, cfg.xbox_ip)
-    xbox_arp_present = bool(xbox_mac)
+    xbox_arp_present = bool(xbox_mac) or has_arp_entry_for_ip(arp_out, cfg.xbox_ip)
     effective_xbox_mac = xbox_mac or normalize_mac(cfg.xbox_mac)
 
     _, ndp_out, _ = _run_cmd(["ndp", "-an"], timeout=2.0)
     xbox_ll6, xbox_guas = parse_ndp_for_mac(ndp_out, effective_xbox_mac)
     xbox_ndp_present = bool(xbox_ll6 or xbox_guas)
+
+    if not xbox_ll6:
+        ra_status = get_ra_daemon_status()
+        ra_target = (ra_status.get("target_ll6") or "").split("%", 1)[0].strip().lower()
+        if ra_status.get("running") and ra_target:
+            try:
+                if ipaddress.IPv6Address(ra_target).is_link_local:
+                    xbox_ll6 = ra_target
+                    xbox_ndp_present = True
+            except ValueError:
+                pass
 
     verge_dir, sock_path = _detect_clash_paths()
 

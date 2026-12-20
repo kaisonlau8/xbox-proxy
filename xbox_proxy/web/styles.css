@@ -107,6 +107,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -422,7 +426,8 @@ a {
   gap: 10px;
 }
 
-.banner-stack:empty {
+.banner-stack:empty,
+.banner-stack:not(:has(> :not([hidden]))) {
   display: none;
 }
 

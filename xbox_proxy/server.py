@@ -606,6 +606,25 @@ async def handle_index(request: web.Request) -> web.StreamResponse:
     return web.Response(text="xbox-proxy web console assets not found.", status=404)
 
 
+@web.middleware
+async def _static_no_cache_middleware(
+    request: web.Request,
+    handler: Any,
+) -> web.StreamResponse:
+    """Prevent stale browser caching for HTML/CSS/JS/SVG static assets."""
+    response = await handler(request)
+    if (
+        not request.path.startswith("/api/")
+        and not response.prepared
+        and (
+            request.path == "/"
+            or request.path.lower().endswith((".html", ".css", ".js", ".svg"))
+        )
+    ):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
+
+
 def create_app(
     cfg: AppConfig | None = None,
     client: MihomoClient | None = None,
@@ -614,7 +633,7 @@ def create_app(
     event_interval: float = 1.0,
 ) -> web.Application:
     """Create configured aiohttp web application for xbox-proxy."""
-    app = web.Application()
+    app = web.Application(middlewares=[_static_no_cache_middleware])
     app[_APP_STATE_KEY] = {"cfg": cfg if cfg is not None else load_config(config_path)}
     app[_APP_CLIENT_KEY] = client
     app[_APP_CFG_PATH_KEY] = config_path

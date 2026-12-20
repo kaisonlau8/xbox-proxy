@@ -236,3 +236,25 @@ def test_api_status_proxies_connections_rules_and_sse(server_env) -> None:
             assert "rules" in event_data
 
     asyncio.run(_run())
+
+
+def test_static_assets_have_no_cache_headers(server_env) -> None:
+    app, _ = server_env
+
+    async def _run() -> None:
+        async with TestClient(TestServer(app)) as tc:
+            for path in ("/", "/styles.css?v=1.0.1", "/app.js?v=1.0.1"):
+                resp = await tc.get(path)
+                assert resp.status == 200, f"{path} returned {resp.status}"
+                assert resp.headers.get("Cache-Control") == "no-cache, must-revalidate"
+
+            head_resp = await tc.head("/styles.css?v=1.0.1")
+            assert head_resp.status == 200
+            assert head_resp.headers.get("Cache-Control") == "no-cache, must-revalidate"
+
+            # API JSON responses remain unaffected by static cache header middleware
+            api_resp = await tc.get("/api/status")
+            assert api_resp.status == 200
+            assert "Cache-Control" not in api_resp.headers
+
+    asyncio.run(_run())
