@@ -309,6 +309,11 @@ function renderStatus() {
       detail: clash.xbox_rules_installed ? `${clash.xbox_rules_count || 0} 条规则生效` : "点击「同步 Clash 规则」",
     },
     {
+      label: "SNI 域名嗅探 (防 DNS 污染)",
+      state: clash.sniffing ? "ok" : "warn",
+      detail: clash.sniffing ? "已开启 (parse-pure-ip / override)" : "未开启，点击「同步 Clash 规则」",
+    },
+    {
       label: "IPv4 转发开启 / ICMP Redirect 关闭",
       state: net.ipv4_forwarding && !net.ipv4_redirect ? "ok" : net.ipv4_forwarding ? "warn" : "err",
       detail: `forwarding=${net.ipv4_forwarding ? 1 : 0}, redirect=${net.ipv4_redirect ? 1 : 0}`,
@@ -370,6 +375,8 @@ function seedConfigForm(cfg) {
   $("cfg-dns-v4").value = Array.isArray(cfg.dns_v4) ? cfg.dns_v4.join(", ") : "223.5.5.5, 119.29.29.29";
   $("cfg-dns-v6").value = cfg.dns_v6 || "2400:3200::1";
   $("cfg-pf-nat").checked = cfg.enable_pf_nat !== false;
+  $("cfg-enable-sniffer").checked = cfg.enable_sniffer !== false;
+  $("cfg-block-quic").checked = cfg.block_quic !== false;
 }
 
 function renderProxies() {
@@ -964,6 +971,8 @@ function bindEvents() {
       dns_v4: splitList($("cfg-dns-v4").value),
       dns_v6: $("cfg-dns-v6").value.trim(),
       enable_pf_nat: $("cfg-pf-nat").checked,
+      enable_sniffer: $("cfg-enable-sniffer").checked,
+      block_quic: $("cfg-block-quic").checked,
     };
 
     try {

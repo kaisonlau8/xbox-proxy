@@ -96,6 +96,21 @@ ISP 下发的 IPv6 前缀可能动态变化，Xbox 也会轮换 SLAAC 临时地�
 - 游戏下载 CDN：`dlassets.xboxlive.com`、`assets1.xboxlive.com`、`assets2.xboxlive.com`、`xvcf1.xboxlive.com`、`xvcf2.xboxlive.com`、`tlu.dl.delivery.mp.microsoft.com`
 - 连通性探测/时间/Teredo：`ipv6.microsoft.com`、`msftconnecttest.com`、`msftncsi.com`、`time.windows.com`
 
+### 5.2 SNI 域名嗅探覆写与 `UDP:443` QUIC 回落（免疫 DHCPv6 DNS 污染）
+许多家用光猫/路由器在广播 IPv6 RA 时会携带 `M=1,O=1` 并通过 DHCPv6 下发运营商 DNS。即使单播 RA 携带了 RDNSS，Xbox 仍可能优先使用 DHCPv6 DNS 解析出被污染的公网 IP（绕过 Fake-IP），尤其是 YouTube 等使用 QUIC（`UDP:443`）的流媒体应用。
+
+为此，`xbox-proxy` 在 `global` 与 `smart` 模式下默认同时启用两项防护：
+1. **Mihomo SNI `sniffer` 覆写**（`enable_sniffer: true`）：
+   - 开启 `force-dns-mapping: true`、`parse-pure-ip: true`、`override-destination: true`；
+   - 监听 `HTTP`（`80`, `8080-8880`）、`TLS`（`443`, `8443`）、`QUIC`（`443`, `8443`）；
+   - 从纯 IP 流量中嗅探真实 SNI/Host 并覆写目标域名，交由代理节点在远端重新解析，免疫上游 DHCPv6 DNS 污染；同时保留 `skip-domain` 白名单避免影响本地/系统推送域名。
+2. **Xbox `UDP:443` QUIC 拦截回落**（`block_quic: true`）：
+   - 在局域网/`fe80::/10` `DIRECT` 安全守卫之后、`Xbox` 策略规则之前，针对 `<xbox_ip>/32`、`fd58:626f:7836::/64` 及每个已发现的 `<gua>/128` 注入：
+     ```text
+     AND,((SRC-IP-CIDR,<cidr>),(NETWORK,udp),(DST-PORT,443)),REJECT
+     ```
+   - 强制 YouTube 等流媒体从易受丢包与污染影响的 QUIC 快速回落至 TCP/TLS（HTTPS），确保在双栈透明代理下稳定播放。
+
 ---
 
 ## 6. 单臂 `pf` NAT 的作用范围

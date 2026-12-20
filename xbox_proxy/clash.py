@@ -64,6 +64,16 @@ XBOX_SMART_DIRECT_SUFFIXES: tuple[str, ...] = (
     *XBOX_CDN_DIRECT_SUFFIXES,
 )
 
+XBOX_SNIFFER_SKIP_DOMAINS: tuple[str, ...] = (
+    "Mijia Cloud",
+    "+.push.apple.com",
+    "+.lan",
+    "+.local",
+    "+.internal",
+    "+.ts.net",
+    "+.tailscale.com",
+)
+
 _PREFERRED_GROUPS: tuple[str, ...] = (
     "PROXY",
     "Proxy",
@@ -357,7 +367,14 @@ def build_xbox_rules(app_cfg: AppConfig) -> list[str]:
             f"AND,((SRC-IP-CIDR,{ula_net}),(IP-CIDR6,fe80::/10,no-resolve)),DIRECT"
         )
 
-    # 2) In smart mode, scope Xbox CDN/NCSI/NTP/Teredo DIRECT rules strictly to Xbox sources
+    # 2) Optional UDP:443 QUIC fallback (forces YouTube/streaming over TCP cleanly)
+    if getattr(app_cfg, "block_quic", True) and src_cidrs:
+        for cidr in src_cidrs:
+            rules.append(
+                f"AND,((SRC-IP-CIDR,{cidr}),(NETWORK,udp),(DST-PORT,443)),REJECT"
+            )
+
+    # 3) In smart mode, scope Xbox CDN/NCSI/NTP/Teredo DIRECT rules strictly to Xbox sources
     if app_cfg.mode == "smart" and src_cidrs:
         for cidr in src_cidrs:
             for suffix in XBOX_SMART_DIRECT_SUFFIXES:
@@ -365,7 +382,7 @@ def build_xbox_rules(app_cfg: AppConfig) -> list[str]:
                     f"AND,((SRC-IP-CIDR,{cidr}),(DOMAIN-SUFFIX,{suffix})),DIRECT"
                 )
 
-    # 3) Catch-all dual-stack rules routing all remaining Xbox IPv4 + IPv6 to Xbox group
+    # 4) Catch-all dual-stack rules routing all remaining Xbox IPv4 + IPv6 to Xbox group
     for cidr in src_cidrs:
         rules.append(f"SRC-IP-CIDR,{cidr},{XBOX_GROUP_NAME},no-resolve")
 
@@ -389,6 +406,26 @@ def is_xbox_rule(rule_str: str, app_cfg: AppConfig | None = None) -> bool:
     if s.startswith("AND,((SRC-IP-CIDR,"):
         if s.endswith(f",{XBOX_GROUP_NAME}") or s.endswith(f",{XBOX_GROUP_NAME},no-resolve"):
             return True
+        if "(NETWORK,udp),(DST-PORT,443)" in s and (
+            s.endswith(",REJECT") or s.endswith(",REJECT-DROP")
+        ):
+            ula_str = (
+                str(_valid_ipv6_net(app_cfg.ula_prefix))
+                if app_cfg and _valid_ipv6_net(app_cfg.ula_prefix)
+                else "fd58:626f:7836::/64"
+            )
+            if f"SRC-IP-CIDR,{ula_str}" in s:
+                return True
+            if app_cfg:
+                v4 = _valid_ipv4(app_cfg.xbox_ip)
+                if v4 and f"SRC-IP-CIDR,{v4}/32" in s:
+                    return True
+                for raw_gua in app_cfg.xbox_guas or []:
+                    gua = _valid_ipv6(raw_gua)
+                    if gua and f"SRC-IP-CIDR,{gua}/128" in s:
+                        return True
+            else:
+                return True
         if s.endswith(",DIRECT"):
             # Matches our ULA fe80:: guard
             ula_str = (
@@ -471,6 +508,24 @@ def transform_mihomo_config(raw_cfg: dict[str, Any], app_cfg: AppConfig) -> dict
     existing_hijack = [str(x) for x in (tun.get("dns-hijack") or []) if x]
     tun["dns-hijack"] = _dedupe([*existing_hijack, "any:53", "tcp://any:53"])
 
+    # SNI sniffer override (guards against leaked/poisoned DNS answers)
+    if getattr(app_cfg, "enable_sniffer", True):
+        existing_sniffer = cfg.get("sniffer") if isinstance(cfg.get("sniffer"), dict) else {}
+        existing_skip = [str(x) for x in (existing_sniffer.get("skip-domain") or []) if x]
+        cfg["sniffer"] = {
+            **existing_sniffer,
+            "enable": True,
+            "force-dns-mapping": True,
+            "parse-pure-ip": True,
+            "override-destination": True,
+            "sniff": {
+                "HTTP": {"ports": [80, "8080-8880"], "override-destination": True},
+                "TLS": {"ports": [443, 8443]},
+                "QUIC": {"ports": [443, 8443]},
+            },
+            "skip-domain": _dedupe([*existing_skip, *XBOX_SNIFFER_SKIP_DOMAINS]),
+        }
+
     # Xbox select proxy group
     groups = cfg.get("proxy-groups")
     if not isinstance(groups, list):
@@ -528,6 +583,8 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
         [_valid_ipv6(g) for g in (app_cfg.xbox_guas or []) if _valid_ipv6(g)],
         ensure_ascii=False,
     )
+    enable_sniffer_json = json.dumps(bool(getattr(app_cfg, "enable_sniffer", True)))
+    skip_domains_json = json.dumps(list(XBOX_SNIFFER_SKIP_DOMAINS), ensure_ascii=False)
 
     block = f"""{SCRIPT_BEGIN_MARKER}
 (function () {{
@@ -536,6 +593,8 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
   const xboxRules = {xbox_rules_json};
   const xboxFakeIp = {fake_ip_json};
   const xboxHijack = ["any:53", "tcp://any:53"];
+  const enableSniffer = {enable_sniffer_json};
+  const snifferSkipDomains = {skip_domains_json};
   const preferredGroups = {preferred_json};
   const directSuffixes = {direct_suffixes_json};
   const ulaPrefix = {json.dumps(ula_str)};
@@ -555,6 +614,13 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
     }}
     if (s.startsWith("AND,((SRC-IP-CIDR,")) {{
       if (s.endsWith("," + xboxGroupName) || s.endsWith("," + xboxGroupName + ",no-resolve")) return true;
+      if (s.indexOf("(NETWORK,udp),(DST-PORT,443)") >= 0 && (s.endsWith(",REJECT") || s.endsWith(",REJECT-DROP"))) {{
+        if (ulaPrefix && s.indexOf("SRC-IP-CIDR," + ulaPrefix) >= 0) return true;
+        if (xboxIp && s.indexOf("SRC-IP-CIDR," + xboxIp + "/32") >= 0) return true;
+        for (const gua of xboxGuas) {{
+          if (s.indexOf("SRC-IP-CIDR," + gua + "/128") >= 0) return true;
+        }}
+      }}
       if (s.endsWith(",DIRECT")) {{
         if (ulaPrefix && s.indexOf("SRC-IP-CIDR," + ulaPrefix) >= 0) {{
           if (s.indexOf("IP-CIDR6,fe80::/10") >= 0) return true;
@@ -583,6 +649,22 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
 
     cfg.tun = cfg.tun || {{}};
     cfg.tun["dns-hijack"] = dedupe([...(cfg.tun["dns-hijack"] || []), ...xboxHijack]);
+
+    if (enableSniffer) {{
+      const prevSniffer = cfg.sniffer && typeof cfg.sniffer === "object" ? cfg.sniffer : {{}};
+      cfg.sniffer = Object.assign({{}}, prevSniffer, {{
+        enable: true,
+        "force-dns-mapping": true,
+        "parse-pure-ip": true,
+        "override-destination": true,
+        sniff: {{
+          HTTP: {{ ports: [80, "8080-8880"], "override-destination": true }},
+          TLS: {{ ports: [443, 8443] }},
+          QUIC: {{ ports: [443, 8443] }},
+        }},
+        "skip-domain": dedupe([...(prevSniffer["skip-domain"] || []), ...snifferSkipDomains]),
+      }});
+    }}
 
     cfg["proxy-groups"] = Array.isArray(cfg["proxy-groups"]) ? cfg["proxy-groups"] : [];
     const existingGroupNames = cfg["proxy-groups"]
@@ -952,7 +1034,7 @@ def filter_xbox_connections(
         meta = item.get("metadata") or {}
         src_ip = str(meta.get("sourceIP") or "")
         dst_ip = str(meta.get("destinationIP") or "")
-        host = str(meta.get("host") or "")
+        host = str(meta.get("host") or meta.get("sniffHost") or "")
         dst_port = str(meta.get("destinationPort") or "")
         is_xbox = _is_xbox_source_ip(src_ip, app_cfg)
         if not use_all and not is_xbox:
@@ -1084,14 +1166,22 @@ def extract_xbox_rules(
         if not relevant:
             continue
 
+        extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+        raw_hit_count = extra.get("hitCount") if "hitCount" in extra else item.get("hitCount")
+        hit_count = int(raw_hit_count or 0)
+        raw_hit_at = extra.get("hitAt") if "hitAt" in extra else item.get("hitAt")
+        hit_at = str(raw_hit_at or "")
+        if hit_count == 0 or hit_at.startswith("1970-01-01"):
+            hit_at = ""
+
         out.append(
             {
                 "index": idx,
                 "type": r_type,
                 "payload": payload,
                 "proxy": proxy,
-                "hitCount": int(item.get("hitCount") or 0),
-                "hitAt": str(item.get("hitAt") or ""),
+                "hitCount": hit_count,
+                "hitAt": hit_at,
             }
         )
     return out

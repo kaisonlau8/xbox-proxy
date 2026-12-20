@@ -68,6 +68,9 @@ def test_build_xbox_rules_global_order_and_guards() -> None:
     rules = clash.build_xbox_rules(_sample_cfg("global"))
     assert rules[0] == "AND,((SRC-IP-CIDR,192.168.1.103/32),(IP-CIDR,192.168.1.0/24,no-resolve)),DIRECT"
     assert rules[1] == "AND,((SRC-IP-CIDR,fd58:626f:7836::/64),(IP-CIDR6,fe80::/10,no-resolve)),DIRECT"
+    assert rules[2] == "AND,((SRC-IP-CIDR,192.168.1.103/32),(NETWORK,udp),(DST-PORT,443)),REJECT"
+    assert rules[3] == "AND,((SRC-IP-CIDR,fd58:626f:7836::/64),(NETWORK,udp),(DST-PORT,443)),REJECT"
+    assert rules[4] == "AND,((SRC-IP-CIDR,2001:db8::103/128),(NETWORK,udp),(DST-PORT,443)),REJECT"
     assert "SRC-IP-CIDR,192.168.1.103/32,Xbox,no-resolve" in rules
     assert "SRC-IP-CIDR,fd58:626f:7836::/64,Xbox,no-resolve" in rules
     assert "SRC-IP-CIDR,2001:db8::103/128,Xbox,no-resolve" in rules
@@ -76,12 +79,13 @@ def test_build_xbox_rules_global_order_and_guards() -> None:
 
 def test_build_xbox_rules_smart_scopes_cdn_direct_above_catchall() -> None:
     rules = clash.build_xbox_rules(_sample_cfg("smart"))
+    quic_idx = rules.index("AND,((SRC-IP-CIDR,192.168.1.103/32),(NETWORK,udp),(DST-PORT,443)),REJECT")
     cdn_idx = next(
         i for i, r in enumerate(rules)
         if "192.168.1.103/32" in r and "dlassets.xboxlive.com" in r and r.endswith(",DIRECT")
     )
     catch_idx = rules.index("SRC-IP-CIDR,192.168.1.103/32,Xbox,no-resolve")
-    assert cdn_idx < catch_idx
+    assert quic_idx < cdn_idx < catch_idx
     assert any("fd58:626f:7836::/64" in r and "msftconnecttest.com" in r and r.endswith(",DIRECT") for r in rules)
     assert any("2001:db8::103/128" in r and "xvcf1.xboxlive.com" in r and r.endswith(",DIRECT") for r in rules)
 
@@ -89,6 +93,7 @@ def test_build_xbox_rules_smart_scopes_cdn_direct_above_catchall() -> None:
 def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
     cfg = _sample_cfg("global")
     raw = _sample_mihomo_yaml()
+    raw["sniffer"] = {"skip-domain": ["+.example.invalid", "+.lan"]}
 
     once = clash.transform_mihomo_config(raw, cfg)
     twice = clash.transform_mihomo_config(once, cfg)
@@ -96,6 +101,16 @@ def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
     assert once == twice
     assert once["allow-lan"] is True
     assert once["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
+    assert once["sniffer"]["enable"] is True
+    assert once["sniffer"]["force-dns-mapping"] is True
+    assert once["sniffer"]["parse-pure-ip"] is True
+    assert once["sniffer"]["override-destination"] is True
+    assert once["sniffer"]["sniff"]["HTTP"] == {"ports": [80, "8080-8880"], "override-destination": True}
+    assert once["sniffer"]["sniff"]["TLS"] == {"ports": [443, 8443]}
+    assert once["sniffer"]["sniff"]["QUIC"] == {"ports": [443, 8443]}
+    assert "+.example.invalid" in once["sniffer"]["skip-domain"]
+    assert "+.ts.net" in once["sniffer"]["skip-domain"]
+    assert once["sniffer"]["skip-domain"].count("+.lan") == 1
     assert once["dns"]["fake-ip-filter"].count("time.*.com") == 1
     assert "+.msftconnecttest.com" in once["dns"]["fake-ip-filter"]
     assert "teredo.ipv6.microsoft.com" in once["dns"]["fake-ip-filter"]
@@ -112,6 +127,18 @@ def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
     assert once["rules"][-3:] == ["RULE-SET,cn-domains,DIRECT", "GEOIP,CN,DIRECT", "MATCH,PROXY"]
     # Original input dict not mutated
     assert raw["allow-lan"] is False
+
+
+def test_transform_mihomo_config_block_quic_toggle_idempotent() -> None:
+    raw = _sample_mihomo_yaml()
+    with_quic = clash.transform_mihomo_config(raw, _sample_cfg("global"))
+    assert any("(NETWORK,udp),(DST-PORT,443)),REJECT" in r for r in with_quic["rules"])
+
+    cfg_no_quic = _sample_cfg("global")
+    cfg_no_quic.block_quic = False
+    without_quic = clash.transform_mihomo_config(with_quic, cfg_no_quic)
+    assert not any("(NETWORK,udp),(DST-PORT,443)),REJECT" in r for r in without_quic["rules"])
+    assert without_quic["rules"][-3:] == raw["rules"]
 
 
 def test_transform_mihomo_config_switches_smart_to_global_cleanly() -> None:
@@ -153,6 +180,10 @@ def test_script_js_inject_remove_idempotent_and_executes_in_node() -> None:
         assert out["allow-lan"] is True
         assert out["proxy-groups"][0]["name"] == "Xbox"
         assert out["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
+        assert out["sniffer"]["enable"] is True
+        assert out["sniffer"]["parse-pure-ip"] is True
+        assert out["sniffer"]["override-destination"] is True
+        assert any("(NETWORK,udp),(DST-PORT,443)),REJECT" in r for r in out["rules"])
         assert out["rules"][-1] == "MATCH,PROXY"
 
 
@@ -274,3 +305,67 @@ def test_filter_xbox_connections_dual_stack() -> None:
     assert len(all_c["connections"]) == 4
     assert all_c["ipv4Count"] == 2
     assert all_c["ipv6Count"] == 2
+
+
+def test_filter_connections_sniff_host_fallback_and_extract_extra_hits() -> None:
+    cfg = _sample_cfg("global")
+    conns = {
+        "connections": [
+            {
+                "id": "sniff-1",
+                "metadata": {
+                    "network": "tcp",
+                    "type": "Tun",
+                    "sourceIP": "192.168.1.103",
+                    "destinationIP": "198.51.100.10",
+                    "destinationPort": "443",
+                    "host": "",
+                    "sniffHost": "video.example.com",
+                },
+                "chains": ["Node-Alpha", "Xbox"],
+                "upload": 10,
+                "download": 20,
+            }
+        ]
+    }
+    res = clash.filter_xbox_connections(conns, cfg, scope="xbox")
+    assert res["connections"][0]["host"] == "video.example.com"
+    assert res["connections"][0]["target"] == "video.example.com:443"
+
+    rules_payload = {
+        "rules": [
+            {
+                "type": "AND",
+                "payload": "((SRC-IP-CIDR,192.168.1.103/32),(NETWORK,udp),(DST-PORT,443))",
+                "proxy": "REJECT",
+                "extra": {"hitCount": 7, "hitAt": "2026-12-20T14:00:00Z"},
+            },
+            {
+                "type": "SrcIPCIDR",
+                "payload": "fd58:626f:7836::/64",
+                "proxy": "Xbox",
+                "extra": {"hitCount": 0, "hitAt": "1970-01-01T00:00:00Z"},
+            },
+            {
+                "type": "SrcIPCIDR",
+                "payload": "192.168.1.103/32",
+                "proxy": "Xbox",
+                "extra": {"hitCount": 3, "hitAt": "1970-01-01T00:00:00Z"},
+            },
+            {
+                "type": "Match",
+                "payload": "",
+                "proxy": "DIRECT",
+                "extra": {"hitCount": 99, "hitAt": "2026-12-20T14:00:00Z"},
+            },
+        ]
+    }
+    extracted = clash.extract_xbox_rules(rules_payload, cfg)
+    assert len(extracted) == 3
+    assert extracted[0]["proxy"] == "REJECT"
+    assert extracted[0]["hitCount"] == 7
+    assert extracted[0]["hitAt"] == "2026-12-20T14:00:00Z"
+    assert extracted[1]["hitCount"] == 0
+    assert extracted[1]["hitAt"] == ""
+    assert extracted[2]["hitCount"] == 3
+    assert extracted[2]["hitAt"] == ""

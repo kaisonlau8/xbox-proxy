@@ -101,6 +101,7 @@ def _collect_clash_snapshot(
         "tun_device": None,
         "tun_stack": None,
         "dns_hijack": [],
+        "sniffing": False,
         "xbox_group_exists": False,
         "xbox_group_now": None,
         "xbox_rules_installed": False,
@@ -125,6 +126,7 @@ def _collect_clash_snapshot(
         clash_status["tun_device"] = tun.get("device") or None
         clash_status["tun_stack"] = tun.get("stack") or None
         clash_status["dns_hijack"] = list(tun.get("dns-hijack") or [])
+        clash_status["sniffing"] = bool(live_cfg.get("sniffing"))
     except MihomoError:
         pass
 
@@ -254,6 +256,9 @@ async def handle_config_update(request: web.Request) -> web.Response:
         if key not in new_data:
             continue
         if key == "mihomo_secret" and (val is None or val == ""):
+            continue
+        if key in ("enable_sniffer", "block_quic", "enable_pf_nat"):
+            new_data[key] = bool(val)
             continue
         if key == "listen_port":
             try:

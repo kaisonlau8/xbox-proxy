@@ -47,6 +47,11 @@ def test_app_config_lan_cidr_and_roundtrip() -> None:
 
     reloaded = AppConfig.from_dict(cfg.to_dict())
     assert reloaded == cfg
+    assert reloaded.enable_sniffer is True
+    assert reloaded.block_quic is True
+    custom = AppConfig.from_dict({"enable_sniffer": False, "block_quic": False})
+    assert custom.enable_sniffer is False
+    assert custom.block_quic is False
 
 
 def test_build_pio_layout() -> None:

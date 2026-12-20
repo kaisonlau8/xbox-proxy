@@ -127,6 +127,11 @@ sudo ./bin/xbox-proxy gateway-down
 
 ## 常见问题 / Troubleshooting
 
+- **为什么 Xbox 上 YouTube 等流媒体打不开或一直转圈？**
+  当主路由器通过 DHCPv6 下发 DNS 时，Xbox 仍可能拿到被污染的公网 IP 并尝试直连 UDP 443（QUIC）。`xbox-proxy` 默认同时开启：
+  1. Mihomo **SNI 域名嗅探覆写**（`sniffer`: `parse-pure-ip` + `override-destination`），从 TLS/HTTP/QUIC 握手还原真实域名并覆盖目标地址交给代理节点远端解析；
+  2. Xbox **`UDP:443` QUIC 拦截回落**（`REJECT`），强制 YouTube 等流媒体回落至 TCP/TLS（HTTPS）稳定播放。
+  两者均可在控制台「Xbox 配置与诊断」标签页中随时开关。
 - **为什么终端 `ping` Xbox 提示 `No route to host`（errno 65）？**
   macOS 本地网络隐私权限（TCC）可能阻止未授权的终端/进程访问局域网 IP。请在 **系统设置 → 隐私与安全性 → 本地网络** 允许你的终端应用。
 - **为什么 Xbox 下载速度只有约 11–12 MB/s？**

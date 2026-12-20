@@ -16,7 +16,7 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=1.0.1" />
+  <link rel="stylesheet" href="/styles.css?v=1.0.2" />
 </head>
 <body>
   <header class="topbar" role="banner">
@@ -477,6 +477,14 @@
                   <input id="cfg-pf-nat" name="enable_pf_nat" type="checkbox" checked />
                   <label for="cfg-pf-nat">启用 pf anchor (<code class="mono">xbox-proxy</code>) 对非 TUN 流量做单臂 NAT（防止不对称路由）</label>
                 </div>
+                <div class="field field-full checkbox-field">
+                  <input id="cfg-enable-sniffer" name="enable_sniffer" type="checkbox" checked />
+                  <label for="cfg-enable-sniffer">开启 SNI 域名嗅探覆写（免疫光猫 DHCPv6 DNS 污染）</label>
+                </div>
+                <div class="field field-full checkbox-field">
+                  <input id="cfg-block-quic" name="block_quic" type="checkbox" checked />
+                  <label for="cfg-block-quic">拦截 Xbox UDP 443 QUIC（YouTube/流媒体强制走 TCP 稳定播放）</label>
+                </div>
               </div>
               <div class="form-footer">
                 <button type="submit" class="btn btn-primary" id="btn-save-config">保存配置并热同步</button>
@@ -489,6 +497,6 @@
     </section>
   </main>
 
-  <script type="module" src="/app.js?v=1.0.1"></script>
+  <script type="module" src="/app.js?v=1.0.2"></script>
 </body>
 </html>

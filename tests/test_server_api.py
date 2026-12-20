@@ -28,12 +28,13 @@ class FakeMihomoClient:
 
     def get_configs(self) -> dict[str, Any]:
         return {
+            "sniffing": True,
             "tun": {
                 "enable": True,
                 "device": "utun4",
                 "stack": "Mips",
                 "dns-hijack": ["any:53", "tcp://any:53"],
-            }
+            },
         }
 
     def get_proxies(self) -> dict[str, Any]:
@@ -168,6 +169,7 @@ def test_api_status_proxies_connections_rules_and_sse(server_env) -> None:
             assert st["config"]["mihomo_secret"] == ""
             assert st["network"]["is_fast_ethernet_bottleneck"] is True
             assert st["clash"]["connected"] is True
+            assert st["clash"]["sniffing"] is True
             assert st["clash"]["xbox_group_exists"] is True
             assert st["clash"]["xbox_rules_count"] == 2
             assert "gateway_up" in st["commands"]
@@ -214,8 +216,10 @@ def test_api_status_proxies_connections_rules_and_sse(server_env) -> None:
             assert disc["config"]["xbox_mac"] == "00:53:00:aa:bb:02"
             assert disc["config"]["xbox_ll6"] == "fe80::1234"
 
-            upd = await (await tc.post("/api/config", json={"mode": "smart"})).json()
+            upd = await (await tc.post("/api/config", json={"mode": "smart", "enable_sniffer": False, "block_quic": False})).json()
             assert upd["mode"] == "smart"
+            assert upd["config"]["enable_sniffer"] is False
+            assert upd["config"]["block_quic"] is False
 
             # POST /api/gateway/up & down (mocked osascript, no popup!)
             up = await (await tc.post("/api/gateway/up")).json()

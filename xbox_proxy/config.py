@@ -66,6 +66,8 @@ class AppConfig:
     dns_v4: list[str] = field(default_factory=lambda: ["223.5.5.5", "119.29.29.29"])
     dns_v6: str = "2400:3200::1"
     enable_pf_nat: bool = True
+    enable_sniffer: bool = True
+    block_quic: bool = True
     listen_host: str = "127.0.0.1"
     listen_port: int = 9640
     mihomo_socket: str = ""

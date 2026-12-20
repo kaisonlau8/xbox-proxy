@@ -21,6 +21,8 @@
   ],
   "dns_v6": "2400:3200::1",
   "enable_pf_nat": true,
+  "enable_sniffer": true,
+  "block_quic": true,
   "listen_host": "127.0.0.1",
   "listen_port": 9640,
   "mihomo_socket": "/var/run/clash-verge-service/users/501/verge-mihomo.sock",
