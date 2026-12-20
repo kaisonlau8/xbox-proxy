@@ -1,0 +1,118 @@
+# Architecture — xbox-proxy Dual-Stack Design
+
+本文档说明 `xbox-proxy` 如何在 macOS + Clash/Mihomo 环境下实现 **仅针对 Xbox 的 100% IPv4 + IPv6 透明代理**，以及它解决的几个关键协议陷阱。
+
+---
+
+## 1. 为什么传统方案无法完整接管 Xbox
+
+1. **Xbox OS 无 HTTP/SOCKS 代理 UI**：仅允许手动配置 IPv4 地址、掩码、网关、主/备 DNS；因此只开 `mixed-port` 无法工作。
+2. **macOS `pf` 没有 Linux `TPROXY`**：`pf rdr` 配合 `redir-port` 只能代理 TCP，无法处理 Xbox Live 必需的 UDP DNS、Teredo（UDP 3544）、派对语音及联机流量。
+3. **Xbox OS 无手动 IPv6 网关/DNS UI**：Xbox 的 IPv6 路由与前缀完全依赖路由器下发的 ICMPv6 Router Advertisement（RA）与 DHCPv6。
+4. **Fake-IPv6 黑洞陷阱**：当 Mihomo 开启 `dns.ipv6: true` 时，域名 AAAA 查询会返回 `fdfe:dcba:9876::/64`（Fake-IPv6）。若 Xbox 收到该地址但 IPv6 默认路由仍指向家用主路由，流量会被主路由直接丢弃。
+5. **家用路由器自带 `pref=high`**：很多光猫/路由器默认在 RA 中广播 `Prf=High` 与 `M=1,O=1`。单纯发送同样 `Prf=High` 的 `::/0` RA 只会形成平局，无法稳定夺取 Xbox 的 IPv6 流量。
+
+---
+
+## 2. 双栈数据包路径
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant X as Xbox (192.168.1.103 / fd58::iid)
+  participant M as macOS (en0: 192.168.1.4 / fd58::1)
+  participant R as ra_daemon.py (root)
+  participant T as Mihomo TUN (utun)
+  participant P as Xbox 策略组节点
+
+  R-->>X: Unicast ICMPv6 RA (HopLimit=255, Prf=High)<br/>PIO fd58:626f:7836::/64<br/>RIO fdfe:dcba:9876::/64, 2000::/3, ::/0<br/>RDNSS 2400:3200::1, fd58:626f:7836::1
+
+  Note over X: RFC 6724 Rule 5: 访问 Fake-IPv6 时<br/>优先选择 ULA 源地址 fd58:626f:7836::iid
+
+  X->>M: DNS Query (223.5.5.5:53 或 2400:3200::1:53)
+  M->>T: 内核转发进入 utun
+  T-->>X: Fake-IPv4 / Fake-IPv6 应答 (dns-hijack: any:53)
+
+  X->>M: IPv4 / IPv6 业务包 (源地址保留)
+  M->>T: utun 路由匹配 (198.18/16, fdfe::/64, 公网分片)
+  T->>P: 命中顶置 SRC-IP-CIDR 规则 → 经 auto-detect-interface 出站
+  P-->>T: 响应流量
+  T-->>M: 写回 utun
+  M-->>X: 转发回 Xbox
+```
+
+---
+
+## 3. IPv6 零泄漏双层机制
+
+### 3.1 单播 RA（不污染局域网其他设备）
+- 不使用会向 `ff02::1` 广播的 `/usr/sbin/rtadvd`。
+- `ra_daemon.py` 使用纯 Python 标准库 `socket.AF_INET6 / socket.SOCK_RAW / socket.IPPROTO_ICMPV6`，直接把 ICMPv6 Type `134` 报文（`Hop Limit = 255`）单播发往 Xbox 的链路本地地址（如 `fe80::1234`）。
+- 退出时发送 2 次 `lifetime = 0, vltime = 0, pltime = 0` 的撤回 RA，Xbox 立即恢复至主路由器默认路由。
+
+### 3.2 RFC 4191 Route Information Option (RIO) 最长前缀胜出
+即使主路由器已广播 `pref=high` 的 `::/0`，我们同时下发：
+- `fdfe:dcba:9876::/64`（Fake-IPv6 段）
+- `2000::/3`（全球单播 IPv6 地址空间）
+- `::/0`（兜底默认路由）
+
+依据最长前缀匹配（Longest Prefix Match），`fdfe:dcba:9876::/64` 与 `2000::/3` 会严格优先于主路由的 `::/0`，而局域网链路本地 `fe80::/10` 与主路由同网段前缀（如 `2001:db8::/64`）保持直连。
+
+### 3.3 RFC 6724 Rule 5 专属 ULA 前缀
+ISP 下发的 IPv6 前缀可能动态变化，Xbox 也会轮换 SLAAC 临时地址。`xbox-proxy` 在 Mac 网卡上绑定专属 ULA 地址 `fd58:626f:7836::1/64`，并在单播 RA 中向 Xbox 下发 PIO `fd58:626f:7836::/64`（`L=1, A=1`）：
+- 只有 Xbox 会配置 `fd58:626f:7836::<iid>`；
+- 按 RFC 6724 源地址选择规则（Rule 5 相同前缀/ULA 标签优先），访问 `fdfe:dcba:9876::/64` Fake-IPv6 时 Xbox 会稳定选用 `fd58:626f:7836::<iid>` 作为源地址；
+- Mihomo 仅需一条恒定不变的 `SRC-IP-CIDR,fd58:626f:7836::/64,Xbox,no-resolve` 规则即可长期命中全部 Fake-IPv6 流量。
+
+### 3.4 动态 NDP MAC 监控（覆盖原始 GUA 字面量）
+对于不经过 DNS、直接连接公网 IPv6 字面量（`2000::/3`）且源地址为 ISP 前缀（如 `2001:db8::103`）的流量，控制台后台每 10 秒读取 `ndp -an`（按归一化后的 Xbox MAC 匹配），自动把新出现的 `/128` GUA 加入 `data/config.local.json` 并热同步至 Mihomo `SRC-IP-CIDR,<gua>/128,Xbox,no-resolve` 规则。
+
+---
+
+## 4. 关键 DNS 设计对比
+
+| Xbox DNS 配置 | 数据包路径 | 结果 |
+|---|---|---|
+| **外部公网 IP（推荐）**：如 `223.5.5.5` / `119.29.29.29` | `Xbox → Mac 内核转发 → utun → dns-hijack: ["any:53", "tcp://any:53"]` | 无论 Mihomo 是否绑定本地 `:53` 端口，都可稳定拦截并返回 Fake-IP |
+| **Mac 自身 IP**（如 `192.168.1.4`） | 直达 Mac 本地接口（绕过 `utun` 路由） | 仅在 Mihomo 以 `root` 绑定 `0.0.0.0:53` 且无端口冲突时可用 |
+| **主路由器 IP**（如 `192.168.1.1`） | 局域网直连主路由（完全绕过 Mac） | **禁止**：会导致 Fake-IP 失效与分流泄漏 |
+
+---
+
+## 5. Mihomo 规则顺序与模式
+
+### `mode: "global"`（默认 — 100% 走代理）
+在 `rules` 数组索引 `0`（所有 `cn-domains` / `GEOIP,CN` 之前）注入：
+1. LAN / 链路本地直连安全守卫：
+   - `AND,((SRC-IP-CIDR,<xbox_ip>/32),(IP-CIDR,<lan_cidr>,no-resolve)),DIRECT`
+   - `AND,((SRC-IP-CIDR,fd58:626f:7836::/64),(IP-CIDR6,fe80::/10,no-resolve)),DIRECT`
+2. Xbox 全量捕获规则：
+   - `SRC-IP-CIDR,<xbox_ip>/32,Xbox,no-resolve`
+   - `SRC-IP-CIDR,fd58:626f:7836::/64,Xbox,no-resolve`
+   - `SRC-IP-CIDR,<gua>/128,Xbox,no-resolve`（每个已探测到的 GUA）
+
+### `mode: "smart"`（可选 — 下载直连、服务代理）
+在 Xbox 兜底捕获规则之前，将以下域名限定为 `DIRECT`：
+- 游戏下载 CDN：`dlassets.xboxlive.com`、`assets1.xboxlive.com`、`assets2.xboxlive.com`、`xvcf1.xboxlive.com`、`xvcf2.xboxlive.com`、`tlu.dl.delivery.mp.microsoft.com`
+- 连通性探测/时间/Teredo：`ipv6.microsoft.com`、`msftconnecttest.com`、`msftncsi.com`、`time.windows.com`
+
+---
+
+## 6. 单臂 `pf` NAT 的作用范围
+
+当开启 `enable_pf_nat` 时，`ra_daemon.py` 仅在物理网卡（如 `en0`）加载独立 anchor `xbox-proxy`：
+
+```pf
+nat on en0 inet from 192.168.1.103 to any -> (en0)
+```
+
+- **绝不在 `utun` 上做 NAT**，否则 Mihomo 会丢失真实的 Xbox 源 IP，`SRC-IP-CIDR` 将完全失效。
+- 该 NAT 仅用于未被 `utun` 捕获、需从 `en0` 转发回主路由器的少量报文（如 ICMP 或例外网段），避免主路由直接回包给 Xbox 造成同网段不对称路由。
+
+---
+
+## 7. 安全与本地状态隔离
+
+- Web 控制台默认仅监听 `127.0.0.1:9640`（本机回环）。
+- 运行时配置文件（`data/config.local.json`）、RA 状态/PID、控制台日志与 Clash 原始备份（`data/backups/`）全部位于已被 `.gitignore` 排除的 `data/` 目录。
+- 所有公开代码、示例配置与文档仅使用 RFC 文档保留地址与占位 MAC（如 `192.168.1.103`、`2001:db8::/64`、`00:53:00:aa:bb:cc`）。

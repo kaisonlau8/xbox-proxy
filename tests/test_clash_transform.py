@@ -1,0 +1,276 @@
+"""Unit tests for xbox_proxy.clash pure transforms, JS injection, and backups."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from unittest.mock import MagicMock
+
+import pytest
+import yaml
+
+from xbox_proxy import clash
+from xbox_proxy.config import AppConfig
+
+
+def _sample_cfg(mode: str = "global") -> AppConfig:
+    return AppConfig(
+        mode=mode,
+        iface="en0",
+        mac_ip="192.168.1.4",
+        mac_netmask="255.255.255.0",
+        mac_ether="00:53:00:aa:bb:01",
+        mac_ll6="fe80::1",
+        router_ip="192.168.1.1",
+        xbox_ip="192.168.1.103",
+        xbox_mac="00:53:00:aa:bb:02",
+        xbox_ll6="fe80::1234",
+        xbox_guas=["2001:db8::103"],
+        ula_prefix="fd58:626f:7836::/64",
+        ula_gw="fd58:626f:7836::1",
+    )
+
+
+def _sample_mihomo_yaml() -> dict:
+    return {
+        "mixed-port": 7897,
+        "allow-lan": False,
+        "mode": "rule",
+        "tun": {
+            "enable": True,
+            "stack": "mips",
+            "dns-hijack": ["any:53"],
+        },
+        "dns": {
+            "enable": True,
+            "enhanced-mode": "fake-ip",
+            "fake-ip-filter": ["*.lan", "time.*.com", "time.*.com"],
+        },
+        "proxies": [
+            {"name": "Node-Alpha", "type": "anytls", "udp": True},
+            {"name": "Node-Beta", "type": "anytls", "udp": True},
+        ],
+        "proxy-groups": [
+            {"name": "AUTO", "type": "url-test", "proxies": ["Node-Alpha", "Node-Beta"]},
+            {"name": "PROXY", "type": "select", "proxies": ["AUTO", "Node-Alpha", "Node-Beta"]},
+        ],
+        "rules": [
+            "RULE-SET,cn-domains,DIRECT",
+            "GEOIP,CN,DIRECT",
+            "MATCH,PROXY",
+        ],
+    }
+
+
+def test_build_xbox_rules_global_order_and_guards() -> None:
+    rules = clash.build_xbox_rules(_sample_cfg("global"))
+    assert rules[0] == "AND,((SRC-IP-CIDR,192.168.1.103/32),(IP-CIDR,192.168.1.0/24,no-resolve)),DIRECT"
+    assert rules[1] == "AND,((SRC-IP-CIDR,fd58:626f:7836::/64),(IP-CIDR6,fe80::/10,no-resolve)),DIRECT"
+    assert "SRC-IP-CIDR,192.168.1.103/32,Xbox,no-resolve" in rules
+    assert "SRC-IP-CIDR,fd58:626f:7836::/64,Xbox,no-resolve" in rules
+    assert "SRC-IP-CIDR,2001:db8::103/128,Xbox,no-resolve" in rules
+    assert not any("dlassets.xboxlive.com" in r for r in rules)
+
+
+def test_build_xbox_rules_smart_scopes_cdn_direct_above_catchall() -> None:
+    rules = clash.build_xbox_rules(_sample_cfg("smart"))
+    cdn_idx = next(
+        i for i, r in enumerate(rules)
+        if "192.168.1.103/32" in r and "dlassets.xboxlive.com" in r and r.endswith(",DIRECT")
+    )
+    catch_idx = rules.index("SRC-IP-CIDR,192.168.1.103/32,Xbox,no-resolve")
+    assert cdn_idx < catch_idx
+    assert any("fd58:626f:7836::/64" in r and "msftconnecttest.com" in r and r.endswith(",DIRECT") for r in rules)
+    assert any("2001:db8::103/128" in r and "xvcf1.xboxlive.com" in r and r.endswith(",DIRECT") for r in rules)
+
+
+def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
+    cfg = _sample_cfg("global")
+    raw = _sample_mihomo_yaml()
+
+    once = clash.transform_mihomo_config(raw, cfg)
+    twice = clash.transform_mihomo_config(once, cfg)
+
+    assert once == twice
+    assert once["allow-lan"] is True
+    assert once["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
+    assert once["dns"]["fake-ip-filter"].count("time.*.com") == 1
+    assert "+.msftconnecttest.com" in once["dns"]["fake-ip-filter"]
+    assert "teredo.ipv6.microsoft.com" in once["dns"]["fake-ip-filter"]
+
+    # Xbox group prefers PROXY / AUTO then leaf nodes + DIRECT
+    xb_group = once["proxy-groups"][0]
+    assert xb_group["name"] == "Xbox"
+    assert xb_group["type"] == "select"
+    assert xb_group["proxies"][:2] == ["PROXY", "AUTO"]
+    assert "Node-Alpha" in xb_group["proxies"]
+    assert "DIRECT" in xb_group["proxies"]
+
+    # Rules preserve all original rules after Xbox rules
+    assert once["rules"][-3:] == ["RULE-SET,cn-domains,DIRECT", "GEOIP,CN,DIRECT", "MATCH,PROXY"]
+    # Original input dict not mutated
+    assert raw["allow-lan"] is False
+
+
+def test_transform_mihomo_config_switches_smart_to_global_cleanly() -> None:
+    raw = _sample_mihomo_yaml()
+    smart_cfg = clash.transform_mihomo_config(raw, _sample_cfg("smart"))
+    global_cfg = clash.transform_mihomo_config(smart_cfg, _sample_cfg("global"))
+
+    assert not any("dlassets.xboxlive.com" in r for r in global_cfg["rules"])
+    assert global_cfg["rules"][-3:] == raw["rules"]
+
+
+def test_script_js_inject_remove_idempotent_and_executes_in_node() -> None:
+    original = (
+        "// Define main function (script entry)\n"
+        "function main(config, profileName) {\n"
+        "  config.customTag = profileName || 'default';\n"
+        "  return config;\n"
+        "}\n"
+    )
+    cfg = _sample_cfg("smart")
+    injected = clash.inject_script_js(original, cfg)
+    injected_twice = clash.inject_script_js(injected, cfg)
+
+    assert injected.count(clash.SCRIPT_BEGIN_MARKER) == 1
+    assert injected == injected_twice
+    assert clash.remove_script_js(injected) == original
+
+    if shutil.which("node"):
+        runner = (
+            injected
+            + "\nconst res = main("
+            + json.dumps(_sample_mihomo_yaml())
+            + ", 'demo');\n"
+            + "console.log(JSON.stringify(res));\n"
+        )
+        proc = subprocess.run(["node", "-e", runner], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout)
+        assert out["customTag"] == "demo"
+        assert out["allow-lan"] is True
+        assert out["proxy-groups"][0]["name"] == "Xbox"
+        assert out["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
+        assert out["rules"][-1] == "MATCH,PROXY"
+
+
+def test_apply_and_restore_clash_integration_backups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    verge_dir = tmp_path / "verge"
+    profiles_dir = verge_dir / "profiles"
+    profiles_dir.mkdir(parents=True)
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(clash, "BACKUP_DIR", backup_dir)
+
+    orig_script = "function main(config, profileName) { return config; }\n"
+    orig_profile_script = "function main(config, profileName) { config.p = 1; return config; }\n"
+    (profiles_dir / "Script.js").write_text(orig_script, encoding="utf-8")
+    (profiles_dir / "active.js").write_text(orig_profile_script, encoding="utf-8")
+    (verge_dir / "profiles.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "current": "prof1",
+                "items": [
+                    {"uid": "prof1", "type": "remote", "option": {"script": "scr1"}},
+                    {"uid": "scr1", "type": "script", "file": "active.js"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    orig_dns = {"dns": {"enable": True, "fake-ip-filter": ["*.lan"]}}
+    (verge_dir / "dns_config.yaml").write_text(yaml.safe_dump(orig_dns), encoding="utf-8")
+    orig_cv = _sample_mihomo_yaml()
+    (verge_dir / "clash-verge.yaml").write_text(yaml.safe_dump(orig_cv), encoding="utf-8")
+
+    cfg = _sample_cfg("global")
+    cfg.clash_verge_dir = str(verge_dir)
+
+    fake_client = MagicMock()
+    fake_client.get_proxies.return_value = {"proxies": {"Xbox": {"now": "PROXY"}}}
+
+    res = clash.apply_clash_integration(cfg, client=fake_client)
+    assert res["ok"] is True
+    assert res["script_updated"] is True
+    assert res["profile_script_updated"] is True
+    assert res["dns_config_updated"] is True
+    assert res["reloaded"] is True
+    assert res["xbox_group_now"] == "PROXY"
+    assert clash.is_script_persisted(cfg) is True
+    assert clash.SCRIPT_BEGIN_MARKER in (profiles_dir / "Script.js").read_text(encoding="utf-8")
+    assert clash.SCRIPT_BEGIN_MARKER in (profiles_dir / "active.js").read_text(encoding="utf-8")
+    updated_dns = yaml.safe_load((verge_dir / "dns_config.yaml").read_text(encoding="utf-8"))
+    assert "+.msftconnecttest.com" in updated_dns["dns"]["fake-ip-filter"]
+    # Original clash-verge.yaml on disk stays untouched while hot-reload sends transformed payload
+    assert yaml.safe_load((verge_dir / "clash-verge.yaml").read_text(encoding="utf-8"))["allow-lan"] is False
+    reloaded_yaml = yaml.safe_load(fake_client.reload_config_payload.call_args.args[0])
+    assert reloaded_yaml["allow-lan"] is True
+    assert reloaded_yaml["proxy-groups"][0]["name"] == "Xbox"
+
+    # Re-applying must NOT overwrite original backup files
+    clash.apply_clash_integration(cfg, client=fake_client)
+    assert (backup_dir / "Script.js.orig").read_text(encoding="utf-8") == orig_script
+
+    # Restore brings back exact originals and clears backups
+    rest = clash.restore_clash_integration(cfg, client=fake_client)
+    assert rest["ok"] is True
+    assert rest["reloaded"] is True
+    assert (profiles_dir / "Script.js").read_text(encoding="utf-8") == orig_script
+    assert (profiles_dir / "active.js").read_text(encoding="utf-8") == orig_profile_script
+    assert yaml.safe_load((verge_dir / "dns_config.yaml").read_text(encoding="utf-8")) == orig_dns
+    assert clash.is_script_persisted(cfg) is False
+
+
+def test_filter_xbox_connections_dual_stack() -> None:
+    cfg = _sample_cfg("global")
+    payload = {
+        "connections": [
+            {
+                "id": "c1",
+                "metadata": {"network": "tcp", "type": "Tun", "sourceIP": "192.168.1.103", "destinationPort": "443", "host": "xboxlive.com"},
+                "rule": "SrcIPCIDR",
+                "rulePayload": "192.168.1.103/32",
+                "chains": ["Node-Alpha", "Xbox"],
+                "upload": 100,
+                "download": 500,
+            },
+            {
+                "id": "c2",
+                "metadata": {"network": "udp", "type": "Tun", "sourceIP": "fd58:626f:7836::abcd", "destinationIP": "fdfe:dcba:9876::5", "destinationPort": "3074"},
+                "rule": "SrcIPCIDR",
+                "rulePayload": "fd58:626f:7836::/64",
+                "chains": ["Node-Alpha", "Xbox"],
+                "upload": 200,
+                "download": 300,
+            },
+            {
+                "id": "c3",
+                "metadata": {"network": "tcp", "type": "Tun", "sourceIP": "2001:db8::103", "destinationIP": "2001:db8::99", "destinationPort": "443"},
+                "rule": "SrcIPCIDR",
+                "rulePayload": "2001:db8::103/128",
+                "chains": ["Node-Alpha", "Xbox"],
+                "upload": 50,
+                "download": 150,
+            },
+            {
+                "id": "c4",
+                "metadata": {"network": "tcp", "type": "HTTP", "sourceIP": "192.168.1.50", "destinationPort": "443", "host": "example.com"},
+                "rule": "Match",
+                "chains": ["DIRECT"],
+                "upload": 999,
+                "download": 999,
+            },
+        ]
+    }
+    xb = clash.filter_xbox_connections(payload, cfg, scope="xbox")
+    assert xb["ipv4Count"] == 1
+    assert xb["ipv6Count"] == 2
+    assert xb["uploadTotal"] == 350
+    assert xb["downloadTotal"] == 950
+    assert [c["id"] for c in xb["connections"]] == ["c1", "c2", "c3"]
+
+    all_c = clash.filter_xbox_connections(payload, cfg, scope="all")
+    assert len(all_c["connections"]) == 4
+    assert all_c["ipv4Count"] == 2
+    assert all_c["ipv6Count"] == 2

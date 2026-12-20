@@ -1,0 +1,196 @@
+"""Unit tests for config helpers, PID liveness, and RFC 4861/4191/8106 RA packet builders."""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import socket
+import struct
+from unittest import mock
+
+import pytest
+
+from xbox_proxy.config import AppConfig, is_redacted_mac, normalize_mac
+from xbox_proxy.detector import (
+    _parse_ifconfig,
+    _parse_networksetup_mac,
+    is_pid_alive,
+    parse_arp_for_ip,
+    parse_ndp_for_mac,
+)
+from xbox_proxy.ra_daemon import _resolve_usable_mac, build_pio, build_ra, build_rdnss, build_rio
+
+
+def test_normalize_mac() -> None:
+    assert normalize_mac("0:53:0:aa:b:c") == "00:53:00:aa:0b:0c"
+    assert normalize_mac("00-53-00-AA-BB-CC") == "00:53:00:aa:bb:cc"
+    assert normalize_mac("") == ""
+
+
+def test_app_config_lan_cidr_and_roundtrip() -> None:
+    cfg = AppConfig(
+        mac_ip="192.168.1.10",
+        mac_netmask="0xffffff00",
+        mac_ether="0:53:0:aa:bb:1",
+        xbox_ip="192.168.1.103",
+        xbox_mac="0:53:0:aa:bb:cc",
+        xbox_ll6="fe80::5678%en0",
+        xbox_guas=["2001:db8::103/128"],
+    )
+    assert cfg.lan_cidr() == "192.168.1.0/24"
+    assert cfg.mac_ether == "00:53:00:aa:bb:01"
+    assert cfg.xbox_mac == "00:53:00:aa:bb:cc"
+    assert cfg.xbox_ll6 == "fe80::5678"
+    assert cfg.xbox_guas == ["2001:db8::103"]
+
+    reloaded = AppConfig.from_dict(cfg.to_dict())
+    assert reloaded == cfg
+
+
+def test_build_pio_layout() -> None:
+    pio = build_pio("fd58:626f:7836::/64", vltime=1800, pltime=900, on_link=True, autonomous=True)
+    assert len(pio) == 32
+    opt_type, opt_len, plen, flags, vltime, pltime, reserved, prefix = struct.unpack("!BBBBIII16s", pio)
+    assert opt_type == 3
+    assert opt_len == 4
+    assert plen == 64
+    assert flags == 0xC0
+    assert vltime == 1800
+    assert pltime == 900
+    assert reserved == 0
+    assert ipaddress.IPv6Address(prefix) == ipaddress.IPv6Address("fd58:626f:7836::")
+
+
+def test_build_rio_lengths() -> None:
+    rio_default = build_rio("::/0", lifetime=1800, prf=1)
+    assert len(rio_default) == 8
+    assert rio_default[:4] == bytes([24, 1, 0, 0x08])
+
+    rio_64 = build_rio("fdfe:dcba:9876::/64", lifetime=1800, prf=1)
+    assert len(rio_64) == 16
+    assert rio_64[:4] == bytes([24, 2, 64, 0x08])
+    assert rio_64[8:16] == ipaddress.IPv6Address("fdfe:dcba:9876::").packed[:8]
+
+    rio_3 = build_rio("2000::/3", lifetime=1800, prf=1)
+    assert len(rio_3) == 16
+    assert rio_3[:4] == bytes([24, 2, 3, 0x08])
+    assert rio_3[8:10] == b"\x20\x00"
+
+    rio_128 = build_rio("2001:db8::103/128", lifetime=1800, prf=1)
+    assert len(rio_128) == 24
+    assert rio_128[:4] == bytes([24, 3, 128, 0x08])
+
+
+def test_build_rdnss_layout() -> None:
+    rdnss = build_rdnss(["2400:3200::1", "fd58:626f:7836::1"], lifetime=1800)
+    assert len(rdnss) == 40
+    opt_type, opt_len, reserved, lifetime = struct.unpack("!BBHI", rdnss[:8])
+    assert opt_type == 25
+    assert opt_len == 5
+    assert reserved == 0
+    assert lifetime == 1800
+    assert socket.inet_ntop(socket.AF_INET6, rdnss[8:24]) == "2400:3200::1"
+    assert socket.inet_ntop(socket.AF_INET6, rdnss[24:40]) == "fd58:626f:7836::1"
+    assert build_rdnss([]) == b""
+
+
+def test_build_ra_and_withdraw() -> None:
+    pkt = build_ra(
+        "00:53:00:aa:bb:01",
+        pio_prefixes=["fd58:626f:7836::/64"],
+        rio_prefixes=["fdfe:dcba:9876::/64", "2000::/3", "::/0"],
+        dns_ips=["2400:3200::1", "fd58:626f:7836::1"],
+        lifetime=1800,
+        prf=1,
+    )
+    # hdr(16) + sllao(8) + pio(32) + rio64(16) + rio3(16) + rio0(8) + rdnss(40) = 136
+    assert len(pkt) == 136
+    assert len(pkt) % 8 == 0
+    ra_type, code, csum, hl, flags, life, reachable, retrans = struct.unpack("!BBHBBHII", pkt[:16])
+    assert (ra_type, code, csum, hl, flags, life, reachable, retrans) == (134, 0, 0, 64, 0x08, 1800, 0, 0)
+    assert pkt[16:24] == bytes([1, 1]) + bytes.fromhex("005300aabb01")
+
+    wd = build_ra(
+        "00:53:00:aa:bb:01",
+        pio_prefixes=["fd58:626f:7836::/64"],
+        rio_prefixes=["fdfe:dcba:9876::/64", "2000::/3", "::/0"],
+        dns_ips=["2400:3200::1", "fd58:626f:7836::1"],
+        lifetime=0,
+        prf=1,
+    )
+    assert len(wd) == 136
+    # Router lifetime = 0
+    assert struct.unpack("!H", wd[6:8])[0] == 0
+    # PIO vltime & pltime = 0
+    assert struct.unpack("!II", wd[28:36]) == (0, 0)
+    # RDNSS lifetime = 0
+    assert struct.unpack("!I", wd[100:104])[0] == 0
+
+
+def test_is_pid_alive_eperm_and_errors() -> None:
+    assert is_pid_alive(0) is False
+    assert is_pid_alive(-1) is False
+    with mock.patch.object(os, "kill", side_effect=PermissionError("Operation not permitted")):
+        assert is_pid_alive(99999) is True
+    with mock.patch.object(os, "kill", side_effect=ProcessLookupError("No such process")):
+        assert is_pid_alive(99999) is False
+    assert is_pid_alive(os.getpid()) is True
+
+
+def test_arp_and_ndp_parsers() -> None:
+    arp = "? (192.168.1.103) at 0:53:0:aa:bb:cc on en0 ifscope [ethernet]\n"
+    assert parse_arp_for_ip(arp, "192.168.1.103") == "00:53:00:aa:bb:cc"
+    assert parse_arp_for_ip(arp, "192.168.1.200") == ""
+
+    ndp = (
+        "fe80::5678%en0   0:53:0:aa:bb:cc   en0   1h2m   R\n"
+        "2001:db8::103    00:53:00:aa:bb:cc en0   1h2m   S\n"
+        "2001:db8::104    00:53:00:aa:bb:cc en0   1h2m   S\n"
+    )
+    ll6, guas = parse_ndp_for_mac(ndp, "00:53:00:aa:bb:cc")
+    assert ll6 == "fe80::5678"
+    assert guas == ["2001:db8::103", "2001:db8::104"]
+
+
+def test_redacted_mac_filtering_and_fallback() -> None:
+    assert is_redacted_mac("02:00:00:00:00:00") is True
+    assert is_redacted_mac("2:0:0:0:0:0") is True
+    assert is_redacted_mac("00:53:00:aa:bb:01") is False
+
+    # ARP & NDP ignore macOS privacy-redacted MACs
+    arp_redacted = "? (192.168.1.103) at 2:0:0:0:0:0 on en0 ifscope [ethernet]\n"
+    assert parse_arp_for_ip(arp_redacted, "192.168.1.103") == ""
+
+    ndp_redacted = "fe80::5678%en0 2:0:0:0:0:0 en0 1h2m R\n"
+    assert parse_ndp_for_mac(ndp_redacted, "02:00:00:00:00:00") == ("", [])
+
+    # networksetup parser returns real MAC for matching Device
+    hw_ports = (
+        "Hardware Port: Ethernet\n"
+        "Device: en0\n"
+        "Ethernet Address: 00:53:00:aa:bb:01\n\n"
+        "Hardware Port: Wi-Fi\n"
+        "Device: en1\n"
+        "Ethernet Address: 00:53:00:aa:bb:02\n"
+    )
+    assert _parse_networksetup_mac(hw_ports, "en0") == "00:53:00:aa:bb:01"
+    assert _parse_networksetup_mac(hw_ports, "en9") == ""
+
+    # _parse_ifconfig ignores redacted ether and falls back to networksetup
+    fake_ifconfig = (
+        "en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n"
+        "\tether 02:00:00:00:00:00\n"
+        "\tinet 192.168.1.10 netmask 0xffffff00 broadcast 192.168.1.255\n"
+        "\tinet6 fe80::1234%en0 prefixlen 64 scopeid 0x6\n"
+        "\tmedia: autoselect (1000baseT <full-duplex>)\n"
+    )
+    with mock.patch("xbox_proxy.detector._run_cmd", return_value=(0, fake_ifconfig, "")), mock.patch(
+        "xbox_proxy.detector._read_mac_via_networksetup", return_value="00:53:00:aa:bb:01"
+    ):
+        info = _parse_ifconfig("en0", "fd58:626f:7836::1")
+        assert info["mac_ether"] == "00:53:00:aa:bb:01"
+
+    # ra_daemon refuses redacted cfg.mac_ether and prefers non-redacted live_mac
+    assert _resolve_usable_mac("02:00:00:00:00:00", "00:53:00:aa:bb:01") == "00:53:00:aa:bb:01"
+    assert _resolve_usable_mac("02:00:00:00:00:00", "2:0:0:0:0:0") == ""
+    assert _resolve_usable_mac("00:53:00:aa:bb:01", "02:00:00:00:00:00") == "00:53:00:aa:bb:01"

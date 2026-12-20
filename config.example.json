@@ -1,0 +1,30 @@
+{
+  "mode": "global",
+  "iface": "en0",
+  "mac_ip": "192.168.1.10",
+  "mac_netmask": "255.255.255.0",
+  "mac_ether": "00:53:00:aa:bb:01",
+  "mac_ll6": "fe80::1234",
+  "router_ip": "192.168.1.1",
+  "xbox_ip": "192.168.1.103",
+  "xbox_mac": "00:53:00:aa:bb:cc",
+  "xbox_ll6": "fe80::5678",
+  "xbox_guas": [
+    "2001:db8::103"
+  ],
+  "ula_prefix": "fd58:626f:7836::/64",
+  "ula_gw": "fd58:626f:7836::1",
+  "fake_ip6_range": "fdfe:dcba:9876::/64",
+  "dns_v4": [
+    "223.5.5.5",
+    "119.29.29.29"
+  ],
+  "dns_v6": "2400:3200::1",
+  "enable_pf_nat": true,
+  "listen_host": "127.0.0.1",
+  "listen_port": 9640,
+  "mihomo_socket": "/var/run/clash-verge-service/users/501/verge-mihomo.sock",
+  "mihomo_http": "",
+  "mihomo_secret": "",
+  "clash_verge_dir": ""
+}
