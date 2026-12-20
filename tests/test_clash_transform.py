@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 import yaml
 
-from xbox_proxy import clash
+from xbox_proxy import benchmark, clash
 from xbox_proxy.config import AppConfig
 
 
@@ -94,12 +94,16 @@ def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
     cfg = _sample_cfg("global")
     raw = _sample_mihomo_yaml()
     raw["sniffer"] = {"skip-domain": ["+.example.invalid", "+.lan"]}
+    raw["dns"]["nameserver-policy"] = {"rule-set:cn-domains": ["https://223.6.6.6/dns-query#DIRECT"]}
+    raw["hosts"] = {"assets1.xboxlive.com": "198.51.100.1", "router.lan": "192.168.1.1"}
+    raw["rules"].insert(0, "AND,((SRC-IP-CIDR,192.168.1.103/32),(DOMAIN-SUFFIX,tlu.dl.delivery.mp.microsoft.com)),DIRECT")
 
     once = clash.transform_mihomo_config(raw, cfg)
     twice = clash.transform_mihomo_config(once, cfg)
 
     assert once == twice
     assert once["allow-lan"] is True
+    assert once["tcp-concurrent"] is True
     assert once["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
     assert once["sniffer"]["enable"] is True
     assert once["sniffer"]["force-dns-mapping"] is True
@@ -114,6 +118,14 @@ def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
     assert once["dns"]["fake-ip-filter"].count("time.*.com") == 1
     assert "+.msftconnecttest.com" in once["dns"]["fake-ip-filter"]
     assert "teredo.ipv6.microsoft.com" in once["dns"]["fake-ip-filter"]
+    assert once["dns"]["nameserver-policy"]["rule-set:cn-domains"] == ["https://223.6.6.6/dns-query#DIRECT"]
+    assert once["dns"]["nameserver-policy"]["+.assets1.xboxlive.com"] == ["https://223.5.5.5/dns-query#DIRECT"]
+    assert once["dns"]["nameserver-policy"]["+.dl.delivery.mp.microsoft.com"] == ["https://223.5.5.5/dns-query#DIRECT"]
+    # Prior pinned CDN host stripped when cdn_hosts is empty; unrelated host kept
+    assert "assets1.xboxlive.com" not in once["hosts"]
+    assert once["hosts"]["router.lan"] == "192.168.1.1"
+    # Legacy tlu.dl rule stripped cleanly
+    assert not any("tlu.dl.delivery.mp.microsoft.com" in r for r in once["rules"])
 
     # Xbox group prefers PROXY / AUTO then leaf nodes + DIRECT
     xb_group = once["proxy-groups"][0]
@@ -127,6 +139,40 @@ def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
     assert once["rules"][-3:] == ["RULE-SET,cn-domains,DIRECT", "GEOIP,CN,DIRECT", "MATCH,PROXY"]
     # Original input dict not mutated
     assert raw["allow-lan"] is False
+
+
+def test_cdn_hosts_pin_and_flush_xbox_cdn_connections() -> None:
+    cfg = _sample_cfg("smart")
+    cfg.cdn_hosts = {"assets1.xboxlive.com": "198.51.100.42"}
+    raw = _sample_mihomo_yaml()
+    transformed = clash.transform_mihomo_config(raw, cfg)
+    assert transformed["dns"]["use-hosts"] is True
+    assert transformed["hosts"]["assets1.xboxlive.com"] == "198.51.100.42"
+
+    # Flush test: preserves UDP 3544 Teredo & rta.xboxlive.com:443 always
+    conns = {
+        "connections": [
+            {"id": "teredo", "metadata": {"network": "udp", "sourceIP": "192.168.1.103", "destinationPort": "3544", "destinationIP": "198.51.100.9"}, "chains": ["Node-Alpha"]},
+            {"id": "rta", "metadata": {"network": "tcp", "sourceIP": "192.168.1.103", "destinationPort": "443", "host": "rta.xboxlive.com"}, "chains": ["Node-Alpha"]},
+            {"id": "cdn-proxy", "metadata": {"network": "tcp", "sourceIP": "192.168.1.103", "destinationPort": "80", "host": "assets1.xboxlive.com"}, "chains": ["Node-Alpha"]},
+            {"id": "cdn-direct", "metadata": {"network": "tcp", "sourceIP": "192.168.1.103", "destinationPort": "80", "host": "dlassets.xboxlive.com"}, "chains": ["DIRECT"]},
+            {"id": "lan-direct", "metadata": {"network": "tcp", "sourceIP": "192.168.1.103", "destinationPort": "445", "destinationIP": "192.168.1.10"}, "chains": ["DIRECT"]},
+        ]
+    }
+    fc = MagicMock()
+    fc.get_connections.return_value = conns
+    assert clash.flush_xbox_cdn_connections(fc, cfg, force_all_cdn=True) == 2
+    closed_force = [c.args[0] for c in fc.close_connection.call_args_list]
+    assert set(closed_force) == {"cdn-proxy", "cdn-direct"}
+
+    fc.reset_mock()
+    assert clash.flush_xbox_cdn_connections(fc, cfg, force_all_cdn=False) == 1
+    assert [c.args[0] for c in fc.close_connection.call_args_list] == ["cdn-proxy"]
+
+    fc.reset_mock()
+    gcfg = _sample_cfg("global")
+    assert clash.flush_xbox_cdn_connections(fc, gcfg, force_all_cdn=False) == 1
+    assert [c.args[0] for c in fc.close_connection.call_args_list] == ["cdn-direct"]
 
 
 def test_transform_mihomo_config_block_quic_toggle_idempotent() -> None:
@@ -178,6 +224,8 @@ def test_script_js_inject_remove_idempotent_and_executes_in_node() -> None:
         out = json.loads(proc.stdout)
         assert out["customTag"] == "demo"
         assert out["allow-lan"] is True
+        assert out["tcp-concurrent"] is True
+        assert out["dns"]["nameserver-policy"]["+.assets1.xboxlive.com"] == ["https://223.5.5.5/dns-query#DIRECT"]
         assert out["proxy-groups"][0]["name"] == "Xbox"
         assert out["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
         assert out["sniffer"]["enable"] is True
@@ -369,3 +417,79 @@ def test_filter_connections_sniff_host_fallback_and_extract_extra_hits() -> None
     assert extracted[1]["hitAt"] == ""
     assert extracted[2]["hitCount"] == 3
     assert extracted[2]["hitAt"] == ""
+
+
+def test_benchmark_delta_and_run_winner_selection(tmp_path: Path) -> None:
+    # Per-connection delta handles new connections and closed connections without negatives
+    delta, cmap = benchmark.compute_per_conn_delta(
+        {"a": 1000, "closed": 5000},
+        [{"id": "a", "download": 1500}, {"id": "new", "download": 800}],
+    )
+    assert delta == 1300
+    assert cmap == {"a": 1500, "new": 800}
+
+    cfg = _sample_cfg("global")
+    tick_counter = {"n": 0}
+    applied_modes: list[tuple[str, dict[str, str]]] = []
+
+    class _BenchClient:
+        def get_proxies(self):
+            return {
+                "proxies": {
+                    "Xbox": {"type": "Selector", "now": "Node-A", "all": ["Node-A", "Node-B", "DIRECT"]},
+                    "Node-A": {"type": "AnyTLS", "udp": True},
+                    "Node-B": {"type": "AnyTLS", "udp": True},
+                    "DIRECT": {"type": "Direct", "udp": True},
+                }
+            }
+
+        def test_proxy_delay(self, name: str, url: str = "", timeout: int = 3500):
+            return {"Node-A": 60, "Node-B": 110}.get(name)
+
+        def select_proxy(self, group: str, name: str):
+            return None
+
+        def get_connections(self):
+            tick_counter["n"] += 1
+            mode_now = applied_modes[-1][0] if applied_modes else "smart"
+            has_pin = bool(applied_modes[-1][1]) if applied_modes else False
+            # Make smart_pin_v4 fastest (5 MB/s)
+            step = 5 * 1024 * 1024 if (mode_now == "smart" and has_pin) else 1 * 1024 * 1024
+            return {
+                "connections": [
+                    {
+                        "id": "dl-1",
+                        "metadata": {"network": "tcp", "sourceIP": "192.168.1.103", "destinationIP": "198.51.100.42", "destinationPort": "80", "host": "assets1.xboxlive.com"},
+                        "chains": ["DIRECT" if mode_now == "smart" else "Node-A"],
+                        "download": tick_counter["n"] * step,
+                        "upload": 0,
+                    }
+                ]
+            }
+
+    state_file = tmp_path / "benchmark_state.json"
+    cfg_file = tmp_path / "config.local.json"
+    fake_edges = {
+        "domain": "assets1.xboxlive.com",
+        "ipv4_edges": [{"ip": "198.51.100.42", "ip_version": 4, "http_code": 404, "tcp_ms": 20.0, "ttfb_ms": 55.0, "ok": True}],
+        "ipv6_edges": [],
+        "best_ipv4": {"ip": "198.51.100.42", "ip_version": 4, "http_code": 404, "tcp_ms": 20.0, "ttfb_ms": 55.0, "ok": True},
+        "best_ipv6": None,
+    }
+    res = benchmark.run_benchmark(
+        cfg,
+        _BenchClient(),
+        cfg_path=cfg_file,
+        sample_seconds=2,
+        warmup_seconds=0,
+        state_path=state_file,
+        probe_fn=lambda iface, domain: fake_edges,
+        apply_fn=lambda c, cl: applied_modes.append((c.mode, dict(c.cdn_hosts))) or {"ok": True},
+        flush_fn=lambda cl, c, force_all_cdn=True: 1,
+        sleep_fn=lambda _: None,
+    )
+    assert res["phase"] == "done"
+    assert res["xbox_idle"] is False
+    assert res["winner"]["id"] == "smart_pin_v4"
+    assert res["winner"]["cdn_hosts"]["assets1.xboxlive.com"] == "198.51.100.42"
+    assert state_file.exists()

@@ -7,11 +7,13 @@ from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
 from aiohttp import web
 
+from .benchmark import load_benchmark_state, run_benchmark
 from .clash import (
     XBOX_GROUP_NAME,
     MihomoClient,
@@ -89,6 +91,40 @@ def _merge_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
     return AppConfig.from_dict(merged)
 
 
+_ENV_CACHE_TTL = 5.0
+
+
+def _invalidate_env_cache(app: web.Application) -> None:
+    app[_APP_STATE_KEY]["env_cache"] = None
+    app[_APP_STATE_KEY]["env_cache_ts"] = 0.0
+
+
+def _get_cached_env(app: web.Application, cfg: AppConfig, active_probe: bool = False) -> dict[str, Any]:
+    if active_probe:
+        res = detect_environment(cfg, active_probe=True)
+        app[_APP_STATE_KEY]["env_cache"] = res
+        app[_APP_STATE_KEY]["env_cache_ts"] = time.monotonic()
+        return res
+    now = time.monotonic()
+    cached = app[_APP_STATE_KEY].get("env_cache")
+    cached_ts = float(app[_APP_STATE_KEY].get("env_cache_ts") or 0.0)
+    if cached is not None and (now - cached_ts) < _ENV_CACHE_TTL:
+        return cached
+    res = detect_environment(cfg, active_probe=False)
+    app[_APP_STATE_KEY]["env_cache"] = res
+    app[_APP_STATE_KEY]["env_cache_ts"] = now
+    return res
+
+
+def _get_benchmark_snapshot(app: web.Application) -> dict[str, Any]:
+    live = app[_APP_STATE_KEY].get("benchmark_state")
+    if isinstance(live, dict):
+        return dict(live)
+    loaded = load_benchmark_state()
+    app[_APP_STATE_KEY]["benchmark_state"] = loaded
+    return dict(loaded)
+
+
 def _collect_clash_snapshot(
     cfg: AppConfig,
     client: MihomoClient,
@@ -102,6 +138,7 @@ def _collect_clash_snapshot(
         "tun_stack": None,
         "dns_hijack": [],
         "sniffing": False,
+        "tcp_concurrent": False,
         "xbox_group_exists": False,
         "xbox_group_now": None,
         "xbox_rules_installed": False,
@@ -127,6 +164,7 @@ def _collect_clash_snapshot(
         clash_status["tun_stack"] = tun.get("stack") or None
         clash_status["dns_hijack"] = list(tun.get("dns-hijack") or [])
         clash_status["sniffing"] = bool(live_cfg.get("sniffing"))
+        clash_status["tcp_concurrent"] = bool(live_cfg.get("tcp-concurrent"))
     except MihomoError:
         pass
 
@@ -162,7 +200,7 @@ async def _build_status(
     cfg = _get_cfg(app)
     client = _get_client(app)
 
-    env_task = asyncio.to_thread(detect_environment, cfg, active_probe)
+    env_task = asyncio.to_thread(_get_cached_env, app, cfg, active_probe)
     ra_task = asyncio.to_thread(get_ra_daemon_status)
     clash_task = asyncio.to_thread(_collect_clash_snapshot, cfg, client)
     env, ra_status, clash_tuple = await asyncio.gather(env_task, ra_task, clash_task)
@@ -257,8 +295,18 @@ async def handle_config_update(request: web.Request) -> web.Response:
             continue
         if key == "mihomo_secret" and (val is None or val == ""):
             continue
-        if key in ("enable_sniffer", "block_quic", "enable_pf_nat"):
+        if key in ("enable_sniffer", "block_quic", "enable_pf_nat", "tcp_concurrent", "cdn_doh_policy"):
             new_data[key] = bool(val)
+            continue
+        if key == "cdn_hosts":
+            if not isinstance(val, dict):
+                return web.json_response({"ok": False, "error": "cdn_hosts must be an object"}, status=400)
+            cleaned_hosts = {
+                str(k).strip().lower().strip("."): str(v).strip()
+                for k, v in val.items()
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+            }
+            new_data[key] = cleaned_hosts
             continue
         if key == "listen_port":
             try:
@@ -271,6 +319,7 @@ async def handle_config_update(request: web.Request) -> web.Response:
     updated_cfg = AppConfig.from_dict(new_data)
     _set_cfg(app, updated_cfg)
     save_config(updated_cfg, app[_APP_CFG_PATH_KEY])
+    _invalidate_env_cache(app)
 
     # Re-apply Clash rules if already installed
     client = _get_client(app)
@@ -292,6 +341,7 @@ async def handle_discover(request: web.Request) -> web.Response:
     updated_cfg = _merge_config_updates(cfg, updates)
     _set_cfg(app, updated_cfg)
     save_config(updated_cfg, app[_APP_CFG_PATH_KEY])
+    _invalidate_env_cache(app)
 
     new_guas = set(updated_cfg.xbox_guas) - old_guas
     client = _get_client(app)
@@ -326,6 +376,7 @@ async def handle_clash_apply(request: web.Request) -> web.Response:
     client = _get_client(app)
     async with app[_APP_APPLY_LOCK_KEY]:
         result = await asyncio.to_thread(apply_clash_integration, cfg, client)
+    _invalidate_env_cache(app)
 
     status, _, _ = await _build_status(app, active_probe=False)
     return web.json_response({"ok": bool(result.get("ok")), "result": result, "status": status})
@@ -337,6 +388,7 @@ async def handle_clash_restore(request: web.Request) -> web.Response:
     client = _get_client(app)
     async with app[_APP_APPLY_LOCK_KEY]:
         result = await asyncio.to_thread(restore_clash_integration, cfg, client)
+    _invalidate_env_cache(app)
 
     status, _, _ = await _build_status(app, active_probe=False)
     return web.json_response({"ok": bool(result.get("ok")), "result": result, "status": status})
@@ -494,6 +546,7 @@ async def _handle_gateway_action(request: web.Request, subcmd: str) -> web.Respo
     app = request.app
     launcher = str(PROJECT_ROOT / "bin" / "xbox-proxy")
     result = await asyncio.to_thread(run_with_osascript, [launcher, subcmd], 90)
+    _invalidate_env_cache(app)
     status, _, _ = await _build_status(app, active_probe=False)
     return web.json_response(
         {
@@ -513,6 +566,76 @@ async def handle_gateway_up(request: web.Request) -> web.Response:
 
 async def handle_gateway_down(request: web.Request) -> web.Response:
     return await _handle_gateway_action(request, "gateway-down")
+
+
+async def handle_benchmark_status(request: web.Request) -> web.Response:
+    snap = _get_benchmark_snapshot(request.app)
+    return web.json_response({"ok": True, **snap})
+
+
+async def handle_benchmark_start(request: web.Request) -> web.Response:
+    app = request.app
+    state = app[_APP_STATE_KEY]
+    existing_thread = state.get("benchmark_thread")
+    if isinstance(existing_thread, threading.Thread) and existing_thread.is_alive():
+        return web.json_response(
+            {"ok": False, "error": "Benchmark already running", "benchmark": _get_benchmark_snapshot(app)},
+            status=409,
+        )
+
+    try:
+        body = await request.json() if request.can_read_body else {}
+    except json.JSONDecodeError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    try:
+        duration = max(1, min(60, int(body.get("duration") or 8)))
+        warmup = max(0, min(15, int(body.get("warmup") if body.get("warmup") is not None else 2)))
+    except (TypeError, ValueError):
+        return web.json_response({"ok": False, "error": "Invalid duration or warmup"}, status=400)
+
+    stop_event = threading.Event()
+    state["benchmark_stop_event"] = stop_event
+    cfg = _get_cfg(app)
+    client = _get_client(app)
+    cfg_path = app[_APP_CFG_PATH_KEY]
+
+    def _on_state(snap: dict[str, Any]) -> None:
+        state["benchmark_state"] = snap
+
+    def _update_cfg(new_cfg: AppConfig) -> None:
+        state["cfg"] = new_cfg
+        _invalidate_env_cache(app)
+
+    def _worker() -> None:
+        final_state = run_benchmark(
+            cfg,
+            client,
+            cfg_path=cfg_path,
+            sample_seconds=duration,
+            warmup_seconds=warmup,
+            stop_event=stop_event,
+            update_cfg_cb=_update_cfg,
+            on_state=_on_state,
+        )
+        state["benchmark_state"] = final_state
+        _invalidate_env_cache(app)
+
+    t = threading.Thread(target=_worker, name="xbox-proxy-benchmark", daemon=True)
+    state["benchmark_thread"] = t
+    t.start()
+    await asyncio.sleep(0.05)
+    return web.json_response({"ok": True, "benchmark": _get_benchmark_snapshot(app)})
+
+
+async def handle_benchmark_stop(request: web.Request) -> web.Response:
+    app = request.app
+    stop_event = app[_APP_STATE_KEY].get("benchmark_stop_event")
+    if isinstance(stop_event, threading.Event):
+        stop_event.set()
+    return web.json_response({"ok": True, "benchmark": _get_benchmark_snapshot(app)})
 
 
 async def handle_events(request: web.Request) -> web.StreamResponse:
@@ -557,8 +680,9 @@ async def handle_events(request: web.Request) -> web.StreamResponse:
                 }
             )
             rules_list = extract_xbox_rules(rules_data, _get_cfg(app)) if rules_data is not None else []
+            benchmark_snap = _get_benchmark_snapshot(app)
             payload = json.dumps(
-                {"status": status, "connections": conns_obj, "rules": rules_list},
+                {"status": status, "connections": conns_obj, "rules": rules_list, "benchmark": benchmark_snap},
                 ensure_ascii=False,
             )
             await response.write(f"event: tick\ndata: {payload}\n\n".encode("utf-8"))
@@ -639,7 +763,14 @@ def create_app(
 ) -> web.Application:
     """Create configured aiohttp web application for xbox-proxy."""
     app = web.Application(middlewares=[_static_no_cache_middleware])
-    app[_APP_STATE_KEY] = {"cfg": cfg if cfg is not None else load_config(config_path)}
+    app[_APP_STATE_KEY] = {
+        "cfg": cfg if cfg is not None else load_config(config_path),
+        "env_cache": None,
+        "env_cache_ts": 0.0,
+        "benchmark_state": None,
+        "benchmark_thread": None,
+        "benchmark_stop_event": None,
+    }
     app[_APP_CLIENT_KEY] = client
     app[_APP_CFG_PATH_KEY] = config_path
     app[_APP_RATE_STATE_KEY] = {}
@@ -659,6 +790,9 @@ def create_app(
     app.router.add_get("/api/connections", handle_connections)
     app.router.add_post("/api/connections/close", handle_connections_close)
     app.router.add_get("/api/rules", handle_rules)
+    app.router.add_get("/api/benchmark/status", handle_benchmark_status)
+    app.router.add_post("/api/benchmark/start", handle_benchmark_start)
+    app.router.add_post("/api/benchmark/stop", handle_benchmark_stop)
     app.router.add_post("/api/gateway/up", handle_gateway_up)
     app.router.add_post("/api/gateway/down", handle_gateway_down)
     app.router.add_get("/api/events", handle_events)

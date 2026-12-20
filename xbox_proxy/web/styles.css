@@ -1353,6 +1353,63 @@ a {
   border-top: 1px solid var(--border);
 }
 
+/* Download Benchmark & Auto-Tuner Tab */
+.bench-progress-wrap {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bench-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.bench-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 220ms ease;
+}
+
+.bench-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.bench-idle-banner {
+  margin: 12px 16px 0;
+}
+
+.bench-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.bench-section-sep {
+  border-top: 1px solid var(--border);
+}
+
+.bench-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
 /* Responsive */
 @media (max-width: 1023px) {
   .topology-grid {

@@ -105,6 +105,7 @@ sudo ./bin/xbox-proxy gateway-up
 | `./bin/xbox-proxy discover` | 否 | 扫描默认网卡、ARP/NDP、Clash socket 并写入 `data/config.local.json` |
 | `./bin/xbox-proxy status [--json]` | 否 | 输出当前双栈网关、RA、Mihomo 状态摘要 |
 | `./bin/xbox-proxy apply-clash --mode global\|smart` | 否 | 备份并同步 Clash Verge `Script.js` 与热加载 Mihomo |
+| `./bin/xbox-proxy benchmark [--duration 8] [--warmup 2] [--json]` | 否 | 探测 CDN 边缘并对直连/固定边缘/代理节点执行实时下载测速择优 |
 | `./bin/xbox-proxy restore-clash` | 否 | 还原 `data/backups/` 中的原始 Clash 配置并热加载 |
 | `./bin/xbox-proxy serve [--host 127.0.0.1] [--port 9640] [--daemon\|--stop]` | 否 | 启停本地实时可视化控制台 |
 | `sudo ./bin/xbox-proxy gateway-up` | 是 | 开启内核转发、ULA 别名、`pf` NAT 与单播 IPv6 RA 守护进程 |

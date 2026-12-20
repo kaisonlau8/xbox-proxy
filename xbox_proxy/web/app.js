@@ -16,6 +16,7 @@ const state = {
   },
   allConnections: null,
   rules: [],
+  benchmark: null,
   scope: "xbox",
   ipFilter: "all",
   search: "",
@@ -314,6 +315,11 @@ function renderStatus() {
       detail: clash.sniffing ? "已开启 (parse-pure-ip / override)" : "未开启，点击「同步 Clash 规则」",
     },
     {
+      label: "TCP 并发竞速 (tcp-concurrent)",
+      state: clash.tcp_concurrent ? "ok" : "warn",
+      detail: clash.tcp_concurrent ? "已开启多 IP 竞速" : "未开启，点击「同步 Clash 规则」",
+    },
+    {
       label: "IPv4 转发开启 / ICMP Redirect 关闭",
       state: net.ipv4_forwarding && !net.ipv4_redirect ? "ok" : net.ipv4_forwarding ? "warn" : "err",
       detail: `forwarding=${net.ipv4_forwarding ? 1 : 0}, redirect=${net.ipv4_redirect ? 1 : 0}`,
@@ -377,6 +383,7 @@ function seedConfigForm(cfg) {
   $("cfg-pf-nat").checked = cfg.enable_pf_nat !== false;
   $("cfg-enable-sniffer").checked = cfg.enable_sniffer !== false;
   $("cfg-block-quic").checked = cfg.block_quic !== false;
+  $("cfg-tcp-concurrent").checked = cfg.tcp_concurrent !== false;
 }
 
 function renderProxies() {
@@ -526,6 +533,126 @@ function renderRules() {
     .join("");
 }
 
+function renderBenchmark() {
+  const b = state.benchmark || {};
+  const running = Boolean(b.running);
+  const progress = Number(b.progress) || 0;
+  const totalSteps = Number(b.total_steps) || 0;
+  const pct = totalSteps > 0 ? Math.min(100, Math.round((progress / totalSteps) * 100)) : running ? 5 : (Array.isArray(b.results) && b.results.length > 0 ? 100 : 0);
+
+  $("btn-bench-start").disabled = running;
+  $("btn-bench-stop").disabled = !running;
+  $("bench-progress-fill").style.width = `${pct}%`;
+  $("bench-progress-bar").setAttribute("aria-valuenow", String(pct));
+  $("bench-progress-text").textContent = `${pct}%`;
+
+  const liveSpeed = Number(b.live_MBps) || 0;
+  $("bench-live-speed").textContent = `实时 ${liveSpeed.toFixed(2)} MB/s`;
+
+  const phaseText = b.error
+    ? `出错：${b.error}`
+    : running
+      ? `正在运行：${b.phase || "测速中…"}`
+      : b.winner
+        ? `已完成 · 最佳策略已自动应用`
+        : "空闲 · 点击开始对直连 DoH / 边缘固定 / 代理节点做实测对比";
+  $("bench-phase-label").textContent = phaseText;
+  $("bench-current-strategy").textContent = b.current_strategy
+    ? `当前测试策略：${b.current_strategy}`
+    : (b.winner && b.winner.label ? `当前生效最佳：${b.winner.label}` : "当前测试策略：--");
+
+  $("bench-idle-banner").hidden = !Boolean(b.xbox_idle);
+
+  const results = Array.isArray(b.results) ? b.results : [];
+  $("count-tab-bench").textContent = String(results.length);
+
+  const winnerId = b.winner && (b.winner.id || b.winner.strategy || b.winner.label);
+  $("bench-winner-badge").textContent = b.winner && b.winner.label ? `最佳: ${b.winner.label}` : "最佳: --";
+
+  const cdnHosts = (state.status && state.status.config && state.status.config.cdn_hosts) || {};
+  const pinnedCount = Object.keys(cdnHosts).length;
+  $("bench-cdn-hosts-note").textContent = pinnedCount > 0
+    ? `当前已固定 ${pinnedCount} 个 CDN 域名`
+    : "当前未固定 CDN Hosts";
+
+  const resTbody = $("bench-results-tbody");
+  if (results.length === 0) {
+    resTbody.innerHTML = `<tr><td colspan="6" class="empty-cell">尚无测速记录。点击「开始自动测速择优」将自动探测 CDN 边缘并对比多套直连/代理策略。</td></tr>`;
+  } else {
+    const sorted = [...results].sort((a, z) => (Number(z.avg_MBps) || 0) - (Number(a.avg_MBps) || 0));
+    resTbody.innerHTML = sorted
+      .map((r) => {
+        const isWin = winnerId && (r.id === winnerId || r.label === winnerId);
+        const avgMB = Number(r.avg_MBps) || 0;
+        const avgMb = Number(r.avg_mbps) || avgMB * 8;
+        const peakMB = Number(r.peak_MBps) || 0;
+        const dlMB = Number(r.downloaded_MB) || 0;
+        const dests = Array.isArray(r.remote_destinations)
+          ? r.remote_destinations.slice(0, 3).join(", ")
+          : String(r.remote_destinations || "--");
+        const modeTag = r.mode === "global"
+          ? `<span class="tag tag-v6">global</span>`
+          : `<span class="tag tag-v4">smart</span>`;
+        const statusTag = isWin
+          ? `<span class="tag tag-udp-on">最佳</span>`
+          : r.error
+            ? `<span class="tag tag-delay-bad">${esc(shortText(r.error, 14))}</span>`
+            : `<span class="tag">已测</span>`;
+        return `
+          <tr>
+            <td>
+              <strong>${esc(r.label || r.id || "--")}</strong>
+              <span class="cell-sub">${modeTag}${r.proxy_node ? ` <span class="mono">${esc(shortText(r.proxy_node, 22))}</span>` : ""}</span>
+            </td>
+            <td class="num mono">${avgMB.toFixed(2)} MB/s · ${avgMb.toFixed(1)} Mbps</td>
+            <td class="num mono">${peakMB.toFixed(2)} MB/s</td>
+            <td class="num mono">${dlMB.toFixed(2)} MB</td>
+            <td class="cell-target mono" title="${esc(dests)}">${esc(dests || "--")}</td>
+            <td>${statusTag}</td>
+          </tr>`;
+      })
+      .join("");
+  }
+
+  const edgesObj = b.edges || {};
+  const v4Edges = Array.isArray(edgesObj.ipv4_edges) ? edgesObj.ipv4_edges : [];
+  const v6Edges = Array.isArray(edgesObj.ipv6_edges) ? edgesObj.ipv6_edges : [];
+  const allEdges = [
+    ...v4Edges.map((e) => ({ ...e, _ver: 4 })),
+    ...v6Edges.map((e) => ({ ...e, _ver: 6 })),
+  ];
+  const bestV4Ip = edgesObj.best_ipv4 && edgesObj.best_ipv4.ip;
+  const bestV6Ip = edgesObj.best_ipv6 && edgesObj.best_ipv6.ip;
+
+  const edgesTbody = $("bench-edges-tbody");
+  if (allEdges.length === 0) {
+    edgesTbody.innerHTML = `<tr><td colspan="5" class="empty-cell">尚未执行边缘探测。测速时会自动通过 AliDNS / DNSPod 解析并测速各 CDN 边缘 IP。</td></tr>`;
+  } else {
+    edgesTbody.innerHTML = allEdges
+      .map((e) => {
+        const ver = Number(e.ip_version || e.ipVersion || e._ver) === 6 ? 6 : 4;
+        const tcpMs = Number(e.connect_ms ?? e.tcp_ms);
+        const ttfbMs = Number(e.ttfb_ms);
+        const ok = e.ok !== false && Number.isFinite(ttfbMs) && ttfbMs > 0 && Number(e.http_code || 200) > 0;
+        const isBest = (ver === 4 && e.ip === bestV4Ip) || (ver === 6 && e.ip === bestV6Ip);
+        const statusBadge = isBest
+          ? `<span class="tag tag-udp-on">首选 (${esc(e.http_code || "OK")})</span>`
+          : ok
+            ? `<span class="tag tag-delay-good">可用 (${esc(e.http_code || "OK")})</span>`
+            : `<span class="tag tag-delay-bad">${esc(e.error || "超时")}</span>`;
+        return `
+          <tr>
+            <td class="mono">${esc(e.ip || "--")}</td>
+            <td><span class="tag ${ver === 6 ? "tag-v6" : "tag-v4"} mono">IPv${ver}</span></td>
+            <td class="num mono">${Number.isFinite(tcpMs) && tcpMs > 0 ? `${Math.round(tcpMs)} ms` : "--"}</td>
+            <td class="num mono">${Number.isFinite(ttfbMs) && ttfbMs > 0 ? `${Math.round(ttfbMs)} ms` : "--"}</td>
+            <td>${statusBadge}</td>
+          </tr>`;
+      })
+      .join("");
+  }
+}
+
 function applyTickPayload(payload) {
   if (payload.status) {
     state.status = payload.status;
@@ -544,15 +671,20 @@ function applyTickPayload(payload) {
     state.rules = Array.isArray(payload.rules) ? payload.rules : payload.rules.rules || [];
     renderRules();
   }
+  if (payload.benchmark) {
+    state.benchmark = payload.benchmark;
+    renderBenchmark();
+  }
 }
 
 async function fetchInitial() {
   try {
-    const [statusRes, proxiesRes, connsRes, rulesRes] = await Promise.all([
+    const [statusRes, proxiesRes, connsRes, rulesRes, benchRes] = await Promise.all([
       apiFetch("/api/status"),
       apiFetch("/api/proxies").catch(() => ({ group: "Xbox", now: "", all: [] })),
       apiFetch("/api/connections?scope=xbox").catch(() => state.connections),
       apiFetch("/api/rules").catch(() => ({ rules: [] })),
+      apiFetch("/api/benchmark/status").catch(() => null),
     ]);
     state.status = statusRes;
     state.proxies = {
@@ -562,12 +694,14 @@ async function fetchInitial() {
     };
     state.connections = connsRes;
     state.rules = Array.isArray(rulesRes) ? rulesRes : rulesRes.rules || [];
+    state.benchmark = benchRes;
     updateThroughputHistory(connsRes.downBps, connsRes.upBps);
     renderStatus();
     renderProxies();
     renderConnections();
     renderChart();
     renderRules();
+    renderBenchmark();
   } catch (err) {
     showToast(`初始化失败：${err.message}`, "err");
   }
@@ -799,7 +933,7 @@ function bindEvents() {
       document.querySelectorAll("[role='tab']").forEach((t) => {
         t.setAttribute("aria-selected", String(t === tab));
       });
-      ["connections", "rules", "setup"].forEach((name) => {
+      ["connections", "rules", "benchmark", "setup"].forEach((name) => {
         $(`tab-${name}`).hidden = name !== target;
       });
     });
@@ -865,6 +999,60 @@ function bindEvents() {
       showToast("已断开全部 Xbox 连接", "ok");
     } catch (err) {
       showToast(`操作失败：${err.message}`, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Benchmark controls
+  $("btn-bench-start").addEventListener("click", async () => {
+    const btn = $("btn-bench-start");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/benchmark/start", {
+        method: "POST",
+        body: JSON.stringify({ duration: 8 }),
+      });
+      if (res && typeof res === "object") {
+        state.benchmark = res.benchmark || res;
+        renderBenchmark();
+      }
+      showToast("已启动自动下载测速择优", "ok");
+    } catch (err) {
+      btn.disabled = false;
+      showToast(`启动测速失败：${err.message}`, "err");
+    }
+  });
+
+  $("btn-bench-stop").addEventListener("click", async () => {
+    const btn = $("btn-bench-stop");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/benchmark/stop", { method: "POST" });
+      if (res && typeof res === "object") {
+        state.benchmark = res.benchmark || res;
+        renderBenchmark();
+      }
+      showToast("已请求停止测速", "info");
+    } catch (err) {
+      showToast(`停止失败：${err.message}`, "err");
+    }
+  });
+
+  $("btn-clear-cdn-hosts").addEventListener("click", async () => {
+    const btn = $("btn-clear-cdn-hosts");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/config", {
+        method: "POST",
+        body: JSON.stringify({ cdn_hosts: {} }),
+      });
+      state.status = res;
+      renderStatus();
+      renderBenchmark();
+      showToast("已清除固定 CDN Hosts 并热同步 Clash", "ok");
+    } catch (err) {
+      showToast(`清除失败：${err.message}`, "err");
     } finally {
       btn.disabled = false;
     }
@@ -973,6 +1161,7 @@ function bindEvents() {
       enable_pf_nat: $("cfg-pf-nat").checked,
       enable_sniffer: $("cfg-enable-sniffer").checked,
       block_quic: $("cfg-block-quic").checked,
+      tcp_concurrent: $("cfg-tcp-concurrent").checked,
     };
 
     try {

@@ -54,14 +54,25 @@ XBOX_CDN_DIRECT_SUFFIXES: tuple[str, ...] = (
     "dlassets.xboxlive.com",
     "assets1.xboxlive.com",
     "assets2.xboxlive.com",
+    "d1.xboxlive.com",
+    "d2.xboxlive.com",
     "xvcf1.xboxlive.com",
     "xvcf2.xboxlive.com",
+    "dl.delivery.mp.microsoft.com",
+    "update.xboxlive.com",
+)
+
+_LEGACY_DIRECT_SUFFIXES: tuple[str, ...] = (
     "tlu.dl.delivery.mp.microsoft.com",
 )
 
 XBOX_SMART_DIRECT_SUFFIXES: tuple[str, ...] = (
     *XBOX_SERVICE_DIRECT_SUFFIXES,
     *XBOX_CDN_DIRECT_SUFFIXES,
+)
+
+XBOX_CDN_DOH_SERVERS: tuple[str, ...] = (
+    "https://223.5.5.5/dns-query#DIRECT",
 )
 
 XBOX_SNIFFER_SKIP_DOMAINS: tuple[str, ...] = (
@@ -427,6 +438,7 @@ def is_xbox_rule(rule_str: str, app_cfg: AppConfig | None = None) -> bool:
             else:
                 return True
         if s.endswith(",DIRECT"):
+            known_direct_suffixes = (*XBOX_SMART_DIRECT_SUFFIXES, *_LEGACY_DIRECT_SUFFIXES)
             # Matches our ULA fe80:: guard
             ula_str = (
                 str(_valid_ipv6_net(app_cfg.ula_prefix))
@@ -436,7 +448,7 @@ def is_xbox_rule(rule_str: str, app_cfg: AppConfig | None = None) -> bool:
             if f"SRC-IP-CIDR,{ula_str}" in s:
                 if "IP-CIDR6,fe80::/10" in s:
                     return True
-                for suffix in XBOX_SMART_DIRECT_SUFFIXES:
+                for suffix in known_direct_suffixes:
                     if f"(DOMAIN-SUFFIX,{suffix})" in s:
                         return True
             if app_cfg:
@@ -445,19 +457,19 @@ def is_xbox_rule(rule_str: str, app_cfg: AppConfig | None = None) -> bool:
                 if v4 and f"SRC-IP-CIDR,{v4}/32" in s:
                     if lan_cidr and f"IP-CIDR,{lan_cidr}" in s:
                         return True
-                    for suffix in XBOX_SMART_DIRECT_SUFFIXES:
+                    for suffix in known_direct_suffixes:
                         if f"(DOMAIN-SUFFIX,{suffix})" in s:
                             return True
                 for raw_gua in app_cfg.xbox_guas or []:
                     gua = _valid_ipv6(raw_gua)
                     if gua and f"SRC-IP-CIDR,{gua}/128" in s:
-                        for suffix in XBOX_SMART_DIRECT_SUFFIXES:
+                        for suffix in known_direct_suffixes:
                             if f"(DOMAIN-SUFFIX,{suffix})" in s:
                                 return True
             else:
                 if "IP-CIDR6,fe80::/10" in s:
                     return True
-                for suffix in XBOX_SMART_DIRECT_SUFFIXES:
+                for suffix in known_direct_suffixes:
                     if f"(DOMAIN-SUFFIX,{suffix})" in s:
                         return True
     return False
@@ -487,10 +499,32 @@ def _build_xbox_group_proxies(raw_cfg: dict[str, Any]) -> list[str]:
     return candidates or ["DIRECT"]
 
 
+def _host_matches_suffixes(host: str, suffixes: tuple[str, ...]) -> bool:
+    h = (host or "").strip().lower().strip(".")
+    if not h:
+        return False
+    return any(h == s or h.endswith("." + s) for s in suffixes)
+
+
+def _clean_cdn_hosts(raw_hosts: Any) -> dict[str, str]:
+    if not isinstance(raw_hosts, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for k, v in raw_hosts.items():
+        if isinstance(k, str) and isinstance(v, str):
+            hk = k.strip().lower().strip(".")
+            hv = v.strip()
+            if hk and hv:
+                cleaned[hk] = hv
+    return cleaned
+
+
 def transform_mihomo_config(raw_cfg: dict[str, Any], app_cfg: AppConfig) -> dict[str, Any]:
     """Idempotently transform a Mihomo YAML config dict for dual-stack Xbox proxying."""
     cfg = copy.deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
     cfg["allow-lan"] = True
+    if getattr(app_cfg, "tcp_concurrent", True):
+        cfg["tcp-concurrent"] = True
 
     # DNS fake-ip-filter (deduplicated + Xbox NCSI/NTP/Teredo/STUN)
     dns = cfg.get("dns")
@@ -499,6 +533,32 @@ def transform_mihomo_config(raw_cfg: dict[str, Any], app_cfg: AppConfig) -> dict
         cfg["dns"] = dns
     existing_filter = [str(x) for x in (dns.get("fake-ip-filter") or []) if x]
     dns["fake-ip-filter"] = _dedupe([*existing_filter, *XBOX_FAKE_IP_FILTER])
+
+    # Direct AliDNS DoH policy for Xbox CDN suffixes (avoids overseas Akamai routing)
+    if getattr(app_cfg, "cdn_doh_policy", True):
+        ns_policy = dns.get("nameserver-policy")
+        if not isinstance(ns_policy, dict):
+            ns_policy = {}
+            dns["nameserver-policy"] = ns_policy
+        for suffix in XBOX_CDN_DIRECT_SUFFIXES:
+            ns_policy[f"+.{suffix}"] = list(XBOX_CDN_DOH_SERVERS)
+
+    # Strip previous Xbox CDN pinned hosts, then merge current cdn_hosts if non-empty
+    hosts = cfg.get("hosts")
+    if isinstance(hosts, dict):
+        hosts = {
+            k: v
+            for k, v in hosts.items()
+            if not _host_matches_suffixes(str(k), XBOX_CDN_DIRECT_SUFFIXES)
+        }
+    else:
+        hosts = {}
+    cdn_hosts = _clean_cdn_hosts(getattr(app_cfg, "cdn_hosts", None))
+    if cdn_hosts:
+        dns["use-hosts"] = True
+        hosts.update(cdn_hosts)
+    if hosts or "hosts" in cfg:
+        cfg["hosts"] = hosts
 
     # TUN dns-hijack (UDP + TCP port 53)
     tun = cfg.get("tun")
@@ -571,7 +631,18 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
     xbox_rules_json = json.dumps(build_xbox_rules(app_cfg), ensure_ascii=False, indent=4)
     fake_ip_json = json.dumps(list(XBOX_FAKE_IP_FILTER), ensure_ascii=False, indent=4)
     preferred_json = json.dumps(list(_PREFERRED_GROUPS), ensure_ascii=False)
-    direct_suffixes_json = json.dumps(list(XBOX_SMART_DIRECT_SUFFIXES), ensure_ascii=False)
+    direct_suffixes_json = json.dumps(
+        list((*XBOX_SMART_DIRECT_SUFFIXES, *_LEGACY_DIRECT_SUFFIXES)),
+        ensure_ascii=False,
+    )
+    cdn_suffixes_json = json.dumps(list(XBOX_CDN_DIRECT_SUFFIXES), ensure_ascii=False)
+    cdn_doh_json = json.dumps(list(XBOX_CDN_DOH_SERVERS), ensure_ascii=False)
+    tcp_concurrent_json = json.dumps(bool(getattr(app_cfg, "tcp_concurrent", True)))
+    cdn_doh_policy_json = json.dumps(bool(getattr(app_cfg, "cdn_doh_policy", True)))
+    cdn_hosts_json = json.dumps(
+        _clean_cdn_hosts(getattr(app_cfg, "cdn_hosts", None)),
+        ensure_ascii=False,
+    )
     ula_str = (
         str(_valid_ipv6_net(app_cfg.ula_prefix))
         if _valid_ipv6_net(app_cfg.ula_prefix)
@@ -595,6 +666,11 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
   const xboxHijack = ["any:53", "tcp://any:53"];
   const enableSniffer = {enable_sniffer_json};
   const snifferSkipDomains = {skip_domains_json};
+  const tcpConcurrent = {tcp_concurrent_json};
+  const cdnDohPolicy = {cdn_doh_policy_json};
+  const cdnSuffixes = {cdn_suffixes_json};
+  const cdnDohServers = {cdn_doh_json};
+  const cdnHosts = {cdn_hosts_json};
   const preferredGroups = {preferred_json};
   const directSuffixes = {direct_suffixes_json};
   const ulaPrefix = {json.dumps(ula_str)};
@@ -604,6 +680,12 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
 
   function dedupe(arr) {{
     return Array.from(new Set((arr || []).filter(Boolean)));
+  }}
+
+  function matchesSuffix(host, suffixes) {{
+    const h = String(host || "").trim().toLowerCase().replace(/\\.+$/, "");
+    if (!h) return false;
+    return suffixes.some((s) => h === s || h.endsWith("." + s));
   }}
 
   function isXboxRule(r) {{
@@ -643,9 +725,42 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
   function applyXboxProxy(config) {{
     const cfg = config || {{}};
     cfg["allow-lan"] = true;
+    if (tcpConcurrent) {{
+      cfg["tcp-concurrent"] = true;
+    }}
 
     cfg.dns = cfg.dns || {{}};
     cfg.dns["fake-ip-filter"] = dedupe([...(cfg.dns["fake-ip-filter"] || []), ...xboxFakeIp]);
+
+    if (cdnDohPolicy) {{
+      const prevPolicy = cfg.dns["nameserver-policy"] && typeof cfg.dns["nameserver-policy"] === "object"
+        ? cfg.dns["nameserver-policy"]
+        : {{}};
+      const nextPolicy = Object.assign({{}}, prevPolicy);
+      for (const s of cdnSuffixes) {{
+        nextPolicy["+." + s] = cdnDohServers.slice();
+      }}
+      cfg.dns["nameserver-policy"] = nextPolicy;
+    }}
+
+    const nextHosts = {{}};
+    if (cfg.hosts && typeof cfg.hosts === "object") {{
+      for (const key of Object.keys(cfg.hosts)) {{
+        if (!matchesSuffix(key, cdnSuffixes)) {{
+          nextHosts[key] = cfg.hosts[key];
+        }}
+      }}
+    }}
+    const pinnedKeys = Object.keys(cdnHosts);
+    if (pinnedKeys.length > 0) {{
+      cfg.dns["use-hosts"] = true;
+      for (const key of pinnedKeys) {{
+        nextHosts[key] = cdnHosts[key];
+      }}
+    }}
+    if (Object.keys(nextHosts).length > 0 || Object.prototype.hasOwnProperty.call(cfg, "hosts")) {{
+      cfg.hosts = nextHosts;
+    }}
 
     cfg.tun = cfg.tun || {{}};
     cfg.tun["dns-hijack"] = dedupe([...(cfg.tun["dns-hijack"] || []), ...xboxHijack]);
@@ -793,7 +908,7 @@ def is_script_persisted(app_cfg: AppConfig) -> bool:
     return False
 
 
-def _update_dns_config_yaml(dns_path: Path) -> bool:
+def _update_dns_config_yaml(dns_path: Path, app_cfg: AppConfig | None = None) -> bool:
     if not dns_path.exists():
         return False
     raw = yaml.safe_load(dns_path.read_text(encoding="utf-8"))
@@ -803,14 +918,98 @@ def _update_dns_config_yaml(dns_path: Path) -> bool:
     if not isinstance(dns_block, dict):
         dns_block = {}
         raw["dns"] = dns_block
+    changed = False
     existing_filter = [str(x) for x in (dns_block.get("fake-ip-filter") or []) if x]
     updated_filter = _dedupe([*existing_filter, *XBOX_FAKE_IP_FILTER])
-    if updated_filter == existing_filter:
+    if updated_filter != existing_filter:
+        dns_block["fake-ip-filter"] = updated_filter
+        changed = True
+    if app_cfg is None or getattr(app_cfg, "cdn_doh_policy", True):
+        ns_policy = dns_block.get("nameserver-policy")
+        if not isinstance(ns_policy, dict):
+            ns_policy = {}
+            dns_block["nameserver-policy"] = ns_policy
+        for suffix in XBOX_CDN_DIRECT_SUFFIXES:
+            key = f"+.{suffix}"
+            target_val = list(XBOX_CDN_DOH_SERVERS)
+            if ns_policy.get(key) != target_val:
+                ns_policy[key] = target_val
+                changed = True
+    if not changed:
         return True
-    dns_block["fake-ip-filter"] = updated_filter
     dumped = yaml.safe_dump(raw, sort_keys=False, allow_unicode=True)
     atomic_write_text(dns_path, dumped, mode=0o644)
     return True
+
+
+def flush_xbox_cdn_connections(
+    client: MihomoClient,
+    app_cfg: AppConfig,
+    force_all_cdn: bool = False,
+) -> int:
+    """Close stale Xbox connections that do not match the active routing strategy.
+
+    Always preserves Teredo (UDP 3544) and Xbox RTA keepalive (rta.xboxlive.com:443).
+    """
+    conns_payload = client.get_connections()
+    raw_conns = conns_payload.get("connections") or []
+    all_cdn_suffixes = (*XBOX_SMART_DIRECT_SUFFIXES, *_LEGACY_DIRECT_SUFFIXES)
+    lan_net = _valid_ipv4_net(app_cfg.lan_cidr())
+    closed = 0
+
+    for item in raw_conns:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "")
+        if not cid:
+            continue
+        meta = item.get("metadata") or {}
+        src_ip = str(meta.get("sourceIP") or "")
+        if not _is_xbox_source_ip(src_ip, app_cfg):
+            continue
+
+        network = str(meta.get("network") or "").lower()
+        dst_port = str(meta.get("destinationPort") or "")
+        dst_ip = str(meta.get("destinationIP") or "")
+        host = str(meta.get("host") or meta.get("sniffHost") or "").lower().strip(".")
+
+        # Preserve Teredo NAT traversal & Xbox RTA signaling keepalive
+        if network == "udp" and dst_port == "3544":
+            continue
+        if dst_port == "443" and (host == "rta.xboxlive.com" or host.endswith(".rta.xboxlive.com")):
+            continue
+
+        chains = item.get("chains") or []
+        first_chain = str(chains[0]) if chains else ""
+        is_cdn_or_http80 = _host_matches_suffixes(host, all_cdn_suffixes) or dst_port == "80"
+
+        should_close = False
+        if force_all_cdn:
+            should_close = is_cdn_or_http80
+        elif app_cfg.mode == "smart":
+            should_close = is_cdn_or_http80 and first_chain != "DIRECT"
+        else:
+            # Global mode: close external DIRECT connections (skip LAN/link-local)
+            is_local = False
+            if dst_ip:
+                try:
+                    d_addr = ipaddress.ip_address(_clean_ip(dst_ip))
+                    if d_addr.version == 4 and lan_net and d_addr in lan_net:
+                        is_local = True
+                    elif d_addr.version == 6 and d_addr.is_link_local:
+                        is_local = True
+                except ValueError:
+                    pass
+            should_close = (first_chain == "DIRECT") and not is_local
+
+        if not should_close:
+            continue
+        try:
+            client.close_connection(cid)
+            closed += 1
+        except MihomoError:
+            continue
+    return closed
 
 
 def apply_clash_integration(
@@ -858,9 +1057,10 @@ def apply_clash_integration(
     if dns_path.exists():
         _backup_once(dns_path, "dns_config.yaml.orig")
         meta["dns_config_path"] = str(dns_path)
-        dns_config_updated = _update_dns_config_yaml(dns_path)
+        dns_config_updated = _update_dns_config_yaml(dns_path, app_cfg=app_cfg)
 
     # 4) Transform clash-verge.yaml in-memory & hot-reload via Mihomo controller
+    flushed_connections = 0
     cv_yaml_path = verge_dir / "clash-verge.yaml"
     if cv_yaml_path.exists():
         _backup_once(cv_yaml_path, "clash-verge.yaml.orig")
@@ -875,6 +1075,10 @@ def apply_clash_integration(
             xbox_info = (proxies_data.get("proxies") or {}).get(XBOX_GROUP_NAME)
             if isinstance(xbox_info, dict):
                 xbox_group_now = xbox_info.get("now")
+            try:
+                flushed_connections = flush_xbox_cdn_connections(mihomo, app_cfg, force_all_cdn=False)
+            except MihomoError as exc:
+                warnings.append(f"Connection flush skipped: {exc}")
         except (OSError, yaml.YAMLError, MihomoError) as exc:
             warnings.append(f"Mihomo hot-reload failed: {exc}")
     else:
@@ -890,6 +1094,7 @@ def apply_clash_integration(
         "profile_script_updated": profile_script_updated,
         "dns_config_updated": dns_config_updated,
         "reloaded": reloaded,
+        "flushed_connections": flushed_connections,
         "xbox_rules_count": xbox_rules_count,
         "xbox_group_now": xbox_group_now,
         "warnings": warnings,

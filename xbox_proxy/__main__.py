@@ -205,6 +205,53 @@ def _cmd_restore_clash(_args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    from .benchmark import run_benchmark
+    from .clash import MihomoClient
+
+    cfg = load_config(LOCAL_CONFIG_PATH)
+    client = MihomoClient.from_config(cfg)
+
+    def _progress(state: dict) -> None:
+        if args.json:
+            return
+        if state.get("phase") == "benchmarking" and state.get("current_strategy"):
+            print(
+                f"  [{state.get('progress_pct', 0):3d}%] {state['current_strategy']}  "
+                f"live={state.get('live_MBps', 0.0):.3f} MB/s",
+                flush=True,
+            )
+
+    if not args.json:
+        print(f"Starting Xbox CDN & strategy benchmark (duration={args.duration}s, warmup={args.warmup}s)...")
+    final = run_benchmark(
+        cfg,
+        client,
+        cfg_path=LOCAL_CONFIG_PATH,
+        sample_seconds=args.duration,
+        warmup_seconds=args.warmup,
+        on_state=_progress,
+    )
+    if args.json:
+        print(json.dumps(final, indent=2, ensure_ascii=False))
+        return 0 if final.get("phase") == "done" else 1
+
+    print("\n=== Results ===")
+    for row in final.get("results") or []:
+        mark = "  <-- WINNER" if final.get("winner") and row["id"] == final["winner"]["id"] else ""
+        print(
+            f"  {row['id']:15s}  avg={row['avg_MBps']:.3f} MB/s ({row['avg_mbps']:.2f} Mbps)  "
+            f"peak={row['peak_MBps']:.3f} MB/s  dl={row['downloaded_MB']:.2f} MB  "
+            f"conns={row['active_conns']}{mark}"
+        )
+    if final.get("xbox_idle"):
+        print("\nNote: Xbox appeared idle (<0.02 MB/s); selected default fast-TTFB strategy.")
+    if final.get("error"):
+        print(f"\nError: {final['error']}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _cmd_gateway_up(_args: argparse.Namespace) -> int:
     cfg = load_config(LOCAL_CONFIG_PATH)
     return ra_daemon.cmd_up(cfg, daemonize=True)
@@ -243,6 +290,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_restore = sub.add_parser("restore-clash", help="Restore original Clash Verge scripts & config")
     p_restore.set_defaults(func=_cmd_restore_clash)
+
+    p_bench = sub.add_parser("benchmark", help="Probe CDN edges and benchmark Xbox download strategies")
+    p_bench.add_argument("--duration", type=int, default=8)
+    p_bench.add_argument("--warmup", type=int, default=2)
+    p_bench.add_argument("--json", action="store_true")
+    p_bench.set_defaults(func=_cmd_benchmark)
 
     p_up = sub.add_parser("gateway-up", help="Enable forwarding, ULA alias, pf NAT, and RA daemon (requires root)")
     p_up.set_defaults(func=_cmd_gateway_up)

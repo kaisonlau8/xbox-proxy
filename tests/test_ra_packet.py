@@ -10,7 +10,7 @@ from unittest import mock
 
 import pytest
 
-from xbox_proxy.config import AppConfig, is_redacted_mac, normalize_mac
+from xbox_proxy.config import BENCHMARK_STATE_PATH, AppConfig, is_redacted_mac, normalize_mac
 from xbox_proxy.detector import (
     _parse_ifconfig,
     _parse_networksetup_mac,
@@ -49,9 +49,25 @@ def test_app_config_lan_cidr_and_roundtrip() -> None:
     assert reloaded == cfg
     assert reloaded.enable_sniffer is True
     assert reloaded.block_quic is True
-    custom = AppConfig.from_dict({"enable_sniffer": False, "block_quic": False})
+    assert reloaded.tcp_concurrent is True
+    assert reloaded.cdn_doh_policy is True
+    assert reloaded.cdn_hosts == {}
+    assert BENCHMARK_STATE_PATH.name == "benchmark_state.json"
+    custom = AppConfig.from_dict(
+        {
+            "enable_sniffer": False,
+            "block_quic": False,
+            "tcp_concurrent": False,
+            "cdn_doh_policy": False,
+            "cdn_hosts": {"Assets1.XboxLive.com": " 198.51.100.10 ", "": "bad"},
+        }
+    )
     assert custom.enable_sniffer is False
     assert custom.block_quic is False
+    assert custom.tcp_concurrent is False
+    assert custom.cdn_doh_policy is False
+    assert custom.cdn_hosts == {"assets1.xboxlive.com": "198.51.100.10"}
+    assert AppConfig.from_dict({"cdn_hosts": ["not-a-dict"]}).cdn_hosts == {}
 
 
 def test_build_pio_layout() -> None:

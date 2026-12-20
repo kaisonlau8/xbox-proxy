@@ -111,6 +111,16 @@ ISP 下发的 IPv6 前缀可能动态变化，Xbox 也会轮换 SLAAC 临时地�
      ```
    - 强制 YouTube 等流媒体从易受丢包与污染影响的 QUIC 快速回落至 TCP/TLS（HTTPS），确保在双栈透明代理下稳定播放。
 
+### 5.3 下载测速择优与 CDN 边缘优化
+在 `smart` 模式下，如果 `sniffer` 覆写了目标域名且上游 DNS 使用海外公共解析器，游戏下载 CDN（如 `assets1.xboxlive.com`）可能被调度至跨洲高延迟边缘节点。`xbox-proxy` 结合以下机制保障下载吞吐：
+1. **CDN 定向 DoH 策略 (`cdn_doh_policy: true`)**：将常见 Xbox 下载 CDN 后缀写入 Mihomo `dns.nameserver-policy`，仅使用国内直连 `https://223.5.5.5/dns-query#DIRECT` 解析，避免跨境 CDN 调度偏差。
+2. **TCP 并发竞速 (`tcp_concurrent: true`)**：启用 `tcp-concurrent: true`，在多 IP 应答时并发发起连接并保留最快响应链路。
+3. **实时多策略测速择优 (`benchmark.py` / 控制台「下载测速择优」)**：
+   - 并发探测 AliDNS（含 ECS 区域提示）与 DNSPod 返回的 IPv4/IPv6 边缘节点，测量 TCP 握手与首包 TTFB；
+   - 依次对 `smart_alidns`、`smart_pin_v4`、`smart_pin_v6` 以及延迟最低的前 2 个代理节点（`global`）做预热 + 实时 `compute_per_conn_delta` 吞吐采样；
+   - 自动将平均速率最高的策略写入 `data/config.local.json` 并热同步 Clash，同时断开旧下载连接使其平滑切换至最优路径。
+4. **探针缓存**：Web 控制台对 `detect_environment()` 增加 5 秒缓存（在配置/发现/网关操作时立即失效），显著降低空闲状态 CPU 占用。
+
 ---
 
 ## 6. 单臂 `pf` NAT 的作用范围

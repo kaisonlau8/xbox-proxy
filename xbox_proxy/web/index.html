@@ -16,7 +16,7 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=1.0.2" />
+  <link rel="stylesheet" href="/styles.css?v=1.0.3" />
 </head>
 <body>
   <header class="topbar" role="banner">
@@ -285,6 +285,9 @@
           <button type="button" class="tab" role="tab" id="tab-btn-rules" aria-controls="tab-rules" aria-selected="false" data-tab="rules">
             规则命中 <span class="tab-count mono" id="count-tab-rules">0</span>
           </button>
+          <button type="button" class="tab" role="tab" id="tab-btn-benchmark" aria-controls="tab-benchmark" aria-selected="false" data-tab="benchmark">
+            下载测速择优 <span class="tab-count mono" id="count-tab-bench">0</span>
+          </button>
           <button type="button" class="tab" role="tab" id="tab-btn-setup" aria-controls="tab-setup" aria-selected="false" data-tab="setup">
             Xbox 配置与诊断
           </button>
@@ -363,7 +366,90 @@
         </div>
       </div>
 
-      <!-- Tab 3: Setup & Diagnostics -->
+      <!-- Tab 3: Download Benchmark & Auto-Tuner -->
+      <div class="tabpanel" id="tab-benchmark" role="tabpanel" aria-labelledby="tab-btn-benchmark" hidden>
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <button type="button" class="btn btn-sm btn-primary" id="btn-bench-start">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+              <span>开始自动测速择优</span>
+            </button>
+            <button type="button" class="btn btn-sm btn-danger" id="btn-bench-stop" disabled>停止测速</button>
+            <button type="button" class="btn btn-sm" id="btn-clear-cdn-hosts">清除固定 CDN Hosts</button>
+          </div>
+          <div class="toolbar-right">
+            <span class="toolbar-note" id="bench-phase-label">空闲 · 点击开始对直连 DoH / 边缘固定 / 代理节点做实测对比</span>
+            <span class="mono subtle-badge" id="bench-live-speed">实时 0.00 MB/s</span>
+          </div>
+        </div>
+
+        <div class="bench-progress-wrap">
+          <div class="bench-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bench-progress-bar">
+            <div class="bench-progress-fill" id="bench-progress-fill" style="width: 0%"></div>
+          </div>
+          <div class="bench-progress-meta">
+            <span id="bench-current-strategy">当前测试策略：--</span>
+            <span class="mono" id="bench-progress-text">0%</span>
+          </div>
+        </div>
+
+        <div class="banner banner-warn bench-idle-banner" id="bench-idle-banner" hidden>
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <div class="banner-body">
+            <strong>未检测到活跃的游戏下载流量</strong>
+            <span>已依据 CDN 首包延迟（TTFB）选择推荐策略。请在 Xbox 开始下载游戏后重新测速以获取真实吞吐排行榜。</span>
+          </div>
+        </div>
+
+        <div class="bench-section">
+          <div class="bench-section-head">
+            <h3 class="sub-heading">策略实测排行榜</h3>
+            <span class="mono subtle-badge" id="bench-winner-badge">最佳: --</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>策略</th>
+                  <th class="num">平均速率 MB/s · Mbps</th>
+                  <th class="num">峰值 MB/s</th>
+                  <th class="num">周期下载</th>
+                  <th>命中远端</th>
+                  <th>状态 / 最佳</th>
+                </tr>
+              </thead>
+              <tbody id="bench-results-tbody">
+                <tr><td colspan="6" class="empty-cell">尚无测速记录。点击「开始自动测速择优」将自动探测 CDN 边缘并对比多套直连/代理策略。</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="bench-section bench-section-sep">
+          <div class="bench-section-head">
+            <h3 class="sub-heading">CDN 边缘节点探测表</h3>
+            <span class="toolbar-note" id="bench-cdn-hosts-note">当前未固定 CDN Hosts</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>IP</th>
+                  <th>协议</th>
+                  <th class="num">TCP 握手</th>
+                  <th class="num">首包 TTFB</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody id="bench-edges-tbody">
+                <tr><td colspan="5" class="empty-cell">尚未执行边缘探测。测速时会自动通过 AliDNS / DNSPod 解析并测速各 CDN 边缘 IP。</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Setup & Diagnostics -->
       <div class="tabpanel" id="tab-setup" role="tabpanel" aria-labelledby="tab-btn-setup" hidden>
         <div class="setup-grid">
           <!-- Column 1: Xbox Manual Config + Preflight -->
@@ -485,6 +571,10 @@
                   <input id="cfg-block-quic" name="block_quic" type="checkbox" checked />
                   <label for="cfg-block-quic">拦截 Xbox UDP 443 QUIC（YouTube/流媒体强制走 TCP 稳定播放）</label>
                 </div>
+                <div class="field field-full checkbox-field">
+                  <input id="cfg-tcp-concurrent" name="tcp_concurrent" type="checkbox" checked />
+                  <label for="cfg-tcp-concurrent">开启 TCP 并发竞速 (<code class="mono">tcp-concurrent</code>，同时尝试多 IP 选最快连接)</label>
+                </div>
               </div>
               <div class="form-footer">
                 <button type="submit" class="btn btn-primary" id="btn-save-config">保存配置并热同步</button>
@@ -497,6 +587,6 @@
     </section>
   </main>
 
-  <script type="module" src="/app.js?v=1.0.2"></script>
+  <script type="module" src="/app.js?v=1.0.3"></script>
 </body>
 </html>

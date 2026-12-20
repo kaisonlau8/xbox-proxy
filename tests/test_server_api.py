@@ -29,6 +29,7 @@ class FakeMihomoClient:
     def get_configs(self) -> dict[str, Any]:
         return {
             "sniffing": True,
+            "tcp-concurrent": True,
             "tun": {
                 "enable": True,
                 "device": "utun4",
@@ -170,6 +171,7 @@ def test_api_status_proxies_connections_rules_and_sse(server_env) -> None:
             assert st["network"]["is_fast_ethernet_bottleneck"] is True
             assert st["clash"]["connected"] is True
             assert st["clash"]["sniffing"] is True
+            assert st["clash"]["tcp_concurrent"] is True
             assert st["clash"]["xbox_group_exists"] is True
             assert st["clash"]["xbox_rules_count"] == 2
             assert "gateway_up" in st["commands"]
@@ -216,10 +218,23 @@ def test_api_status_proxies_connections_rules_and_sse(server_env) -> None:
             assert disc["config"]["xbox_mac"] == "00:53:00:aa:bb:02"
             assert disc["config"]["xbox_ll6"] == "fe80::1234"
 
-            upd = await (await tc.post("/api/config", json={"mode": "smart", "enable_sniffer": False, "block_quic": False})).json()
+            upd = await (await tc.post(
+                "/api/config",
+                json={
+                    "mode": "smart",
+                    "enable_sniffer": False,
+                    "block_quic": False,
+                    "tcp_concurrent": False,
+                    "cdn_doh_policy": False,
+                    "cdn_hosts": {"assets1.xboxlive.com": "198.51.100.42"},
+                },
+            )).json()
             assert upd["mode"] == "smart"
             assert upd["config"]["enable_sniffer"] is False
             assert upd["config"]["block_quic"] is False
+            assert upd["config"]["tcp_concurrent"] is False
+            assert upd["config"]["cdn_doh_policy"] is False
+            assert upd["config"]["cdn_hosts"] == {"assets1.xboxlive.com": "198.51.100.42"}
 
             # POST /api/gateway/up & down (mocked osascript, no popup!)
             up = await (await tc.post("/api/gateway/up")).json()
@@ -238,6 +253,38 @@ def test_api_status_proxies_connections_rules_and_sse(server_env) -> None:
             assert "status" in event_data
             assert "connections" in event_data
             assert "rules" in event_data
+            assert "benchmark" in event_data
+
+            # Benchmark API routes
+            bst = await (await tc.get("/api/benchmark/status")).json()
+            assert bst["ok"] is True
+            assert "results" in bst
+            stop_res = await (await tc.post("/api/benchmark/stop")).json()
+            assert stop_res["ok"] is True
+
+    asyncio.run(_run())
+
+
+def test_detect_environment_cached_and_invalidated(server_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, _ = server_env
+    calls = {"n": 0}
+
+    def _counting_detect(cfg, active_probe=False):
+        calls["n"] += 1
+        return {
+            "config_updates": {},
+            "network": {"iface_media": "1000baseT", "is_fast_ethernet_bottleneck": False},
+        }
+
+    monkeypatch.setattr("xbox_proxy.server.detect_environment", _counting_detect)
+
+    async def _run() -> None:
+        async with TestClient(TestServer(app)) as tc:
+            await tc.get("/api/status")
+            await tc.get("/api/status")
+            assert calls["n"] == 1
+            await tc.post("/api/config", json={"mode": "global"})
+            assert calls["n"] == 2
 
     asyncio.run(_run())
 

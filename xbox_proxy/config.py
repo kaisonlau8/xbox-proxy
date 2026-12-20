@@ -19,6 +19,7 @@ RA_PID_PATH = DATA_DIR / "ra_daemon.pid"
 SERVER_PID_PATH = DATA_DIR / "server.pid"
 SERVER_LOG_PATH = DATA_DIR / "server.log"
 BACKUP_DIR = DATA_DIR / "backups"
+BENCHMARK_STATE_PATH = DATA_DIR / "benchmark_state.json"
 
 _MAC_SPLIT_RE = re.compile(r"[:\-]")
 REDACTED_MAC = "02:00:00:00:00:00"
@@ -68,6 +69,9 @@ class AppConfig:
     enable_pf_nat: bool = True
     enable_sniffer: bool = True
     block_quic: bool = True
+    tcp_concurrent: bool = True
+    cdn_doh_policy: bool = True
+    cdn_hosts: dict[str, str] = field(default_factory=dict)
     listen_host: str = "127.0.0.1"
     listen_port: int = 9640
     mihomo_socket: str = ""
@@ -91,6 +95,14 @@ class AppConfig:
         ]
         if not self.dns_v4:
             self.dns_v4 = ["223.5.5.5", "119.29.29.29"]
+        cleaned_hosts: dict[str, str] = {}
+        if isinstance(self.cdn_hosts, dict):
+            for k, v in self.cdn_hosts.items():
+                ks = str(k).strip().lower()
+                vs = str(v).strip()
+                if ks and vs:
+                    cleaned_hosts[ks] = vs
+        self.cdn_hosts = cleaned_hosts
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -103,7 +115,17 @@ class AppConfig:
         filtered: dict[str, Any] = {}
         for key, value in data.items():
             if key in allowed and value is not None:
-                filtered[key] = value
+                if key == "cdn_hosts":
+                    if isinstance(value, dict):
+                        filtered[key] = {
+                            str(k).strip().lower(): str(v).strip()
+                            for k, v in value.items()
+                            if str(k).strip() and str(v).strip()
+                        }
+                    else:
+                        filtered[key] = {}
+                else:
+                    filtered[key] = value
         return cls(**filtered)
 
     def lan_cidr(self) -> str:
