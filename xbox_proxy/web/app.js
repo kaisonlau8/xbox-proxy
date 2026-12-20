@@ -384,6 +384,8 @@ function seedConfigForm(cfg) {
   $("cfg-enable-sniffer").checked = cfg.enable_sniffer !== false;
   $("cfg-block-quic").checked = cfg.block_quic !== false;
   $("cfg-tcp-concurrent").checked = cfg.tcp_concurrent !== false;
+  $("cfg-anytls-disable-reuse").checked = cfg.anytls_disable_reuse !== false;
+  $("cfg-tun-stack").value = cfg.tun_stack || "mixed";
 }
 
 function renderProxies() {
@@ -598,13 +600,21 @@ function renderBenchmark() {
           : r.error
             ? `<span class="tag tag-delay-bad">${esc(shortText(r.error, 14))}</span>`
             : `<span class="tag">已测</span>`;
+        const p50Mb = Number(r.p50_mbps);
+        const minMb = Number(r.min_mbps);
+        const stackTag = r.tun_stack
+          ? ` <span class="tag mono">${esc(r.tun_stack)}</span>`
+          : "";
+        const stabilitySub = Number.isFinite(p50Mb) && p50Mb > 0
+          ? `<span class="cell-sub mono">P50 ${p50Mb.toFixed(1)} · 最低 ${Number.isFinite(minMb) ? minMb.toFixed(1) : "0.0"} Mbps</span>`
+          : "";
         return `
           <tr>
             <td>
               <strong>${esc(r.label || r.id || "--")}</strong>
-              <span class="cell-sub">${modeTag}${r.proxy_node ? ` <span class="mono">${esc(shortText(r.proxy_node, 22))}</span>` : ""}</span>
+              <span class="cell-sub">${modeTag}${stackTag}${r.proxy_node ? ` <span class="mono">${esc(shortText(r.proxy_node, 22))}</span>` : ""}</span>
             </td>
-            <td class="num mono">${avgMB.toFixed(2)} MB/s · ${avgMb.toFixed(1)} Mbps</td>
+            <td class="num mono">${avgMB.toFixed(2)} MB/s · ${avgMb.toFixed(1)} Mbps${stabilitySub}</td>
             <td class="num mono">${peakMB.toFixed(2)} MB/s</td>
             <td class="num mono">${dlMB.toFixed(2)} MB</td>
             <td class="cell-target mono" title="${esc(dests)}">${esc(dests || "--")}</td>
@@ -1011,7 +1021,7 @@ function bindEvents() {
     try {
       const res = await apiFetch("/api/benchmark/start", {
         method: "POST",
-        body: JSON.stringify({ duration: 8 }),
+        body: JSON.stringify({ duration: 8, top_nodes: 6 }),
       });
       if (res && typeof res === "object") {
         state.benchmark = res.benchmark || res;
@@ -1162,6 +1172,8 @@ function bindEvents() {
       enable_sniffer: $("cfg-enable-sniffer").checked,
       block_quic: $("cfg-block-quic").checked,
       tcp_concurrent: $("cfg-tcp-concurrent").checked,
+      anytls_disable_reuse: $("cfg-anytls-disable-reuse").checked,
+      tun_stack: $("cfg-tun-stack").value,
     };
 
     try {

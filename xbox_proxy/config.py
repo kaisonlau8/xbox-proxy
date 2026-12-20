@@ -23,6 +23,7 @@ BENCHMARK_STATE_PATH = DATA_DIR / "benchmark_state.json"
 
 _MAC_SPLIT_RE = re.compile(r"[:\-]")
 REDACTED_MAC = "02:00:00:00:00:00"
+VALID_TUN_STACKS = frozenset({"mixed", "system", "gvisor", "mips", ""})
 
 
 def normalize_mac(mac: str) -> str:
@@ -72,6 +73,8 @@ class AppConfig:
     tcp_concurrent: bool = True
     cdn_doh_policy: bool = True
     cdn_hosts: dict[str, str] = field(default_factory=dict)
+    anytls_disable_reuse: bool = True
+    tun_stack: str = "mixed"
     listen_host: str = "127.0.0.1"
     listen_port: int = 9640
     mihomo_socket: str = ""
@@ -95,6 +98,8 @@ class AppConfig:
         ]
         if not self.dns_v4:
             self.dns_v4 = ["223.5.5.5", "119.29.29.29"]
+        stack = str(self.tun_stack or "").strip().lower()
+        self.tun_stack = stack if stack in VALID_TUN_STACKS else "mixed"
         cleaned_hosts: dict[str, str] = {}
         if isinstance(self.cdn_hosts, dict):
             for k, v in self.cdn_hosts.items():

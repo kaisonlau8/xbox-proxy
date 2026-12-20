@@ -105,6 +105,8 @@ def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
     assert once["allow-lan"] is True
     assert once["tcp-concurrent"] is True
     assert once["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
+    assert once["tun"]["stack"] == "mixed"
+    assert all(p.get("disable-reuse") is True for p in once["proxies"] if p["type"] == "anytls")
     assert once["sniffer"]["enable"] is True
     assert once["sniffer"]["force-dns-mapping"] is True
     assert once["sniffer"]["parse-pure-ip"] is True
@@ -225,6 +227,8 @@ def test_script_js_inject_remove_idempotent_and_executes_in_node() -> None:
         assert out["customTag"] == "demo"
         assert out["allow-lan"] is True
         assert out["tcp-concurrent"] is True
+        assert out["tun"]["stack"] == "mixed"
+        assert all(p.get("disable-reuse") is True for p in out["proxies"] if p["type"] == "anytls")
         assert out["dns"]["nameserver-policy"]["+.assets1.xboxlive.com"] == ["https://223.5.5.5/dns-query#DIRECT"]
         assert out["proxy-groups"][0]["name"] == "Xbox"
         assert out["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
@@ -244,8 +248,10 @@ def test_apply_and_restore_clash_integration_backups(tmp_path: Path, monkeypatch
 
     orig_script = "function main(config, profileName) { return config; }\n"
     orig_profile_script = "function main(config, profileName) { config.p = 1; return config; }\n"
+    orig_other_script = "function main(config, profileName) { config.p = 2; return config; }\n"
     (profiles_dir / "Script.js").write_text(orig_script, encoding="utf-8")
     (profiles_dir / "active.js").write_text(orig_profile_script, encoding="utf-8")
+    (profiles_dir / "other.js").write_text(orig_other_script, encoding="utf-8")
     (verge_dir / "profiles.yaml").write_text(
         yaml.safe_dump(
             {
@@ -253,6 +259,7 @@ def test_apply_and_restore_clash_integration_backups(tmp_path: Path, monkeypatch
                 "items": [
                     {"uid": "prof1", "type": "remote", "option": {"script": "scr1"}},
                     {"uid": "scr1", "type": "script", "file": "active.js"},
+                    {"uid": "scr2", "type": "script", "file": "other.js"},
                 ],
             }
         ),
@@ -279,6 +286,8 @@ def test_apply_and_restore_clash_integration_backups(tmp_path: Path, monkeypatch
     assert clash.is_script_persisted(cfg) is True
     assert clash.SCRIPT_BEGIN_MARKER in (profiles_dir / "Script.js").read_text(encoding="utf-8")
     assert clash.SCRIPT_BEGIN_MARKER in (profiles_dir / "active.js").read_text(encoding="utf-8")
+    assert clash.SCRIPT_BEGIN_MARKER in (profiles_dir / "other.js").read_text(encoding="utf-8")
+    assert res["profile_scripts_updated_count"] == 2
     updated_dns = yaml.safe_load((verge_dir / "dns_config.yaml").read_text(encoding="utf-8"))
     assert "+.msftconnecttest.com" in updated_dns["dns"]["fake-ip-filter"]
     # Original clash-verge.yaml on disk stays untouched while hot-reload sends transformed payload
@@ -297,6 +306,7 @@ def test_apply_and_restore_clash_integration_backups(tmp_path: Path, monkeypatch
     assert rest["reloaded"] is True
     assert (profiles_dir / "Script.js").read_text(encoding="utf-8") == orig_script
     assert (profiles_dir / "active.js").read_text(encoding="utf-8") == orig_profile_script
+    assert (profiles_dir / "other.js").read_text(encoding="utf-8") == orig_other_script
     assert yaml.safe_load((verge_dir / "dns_config.yaml").read_text(encoding="utf-8")) == orig_dns
     assert clash.is_script_persisted(cfg) is False
 
@@ -430,31 +440,39 @@ def test_benchmark_delta_and_run_winner_selection(tmp_path: Path) -> None:
 
     cfg = _sample_cfg("global")
     tick_counter = {"n": 0}
-    applied_modes: list[tuple[str, dict[str, str]]] = []
+    applied_history: list[tuple[str, dict[str, str], str]] = []
 
     class _BenchClient:
+        def get_configs(self):
+            return {"tun": {"enable": True, "stack": applied_history[-1][2] if applied_history else "mixed"}}
+
         def get_proxies(self):
             return {
                 "proxies": {
-                    "Xbox": {"type": "Selector", "now": "Node-A", "all": ["Node-A", "Node-B", "DIRECT"]},
+                    "Xbox": {"type": "Selector", "now": "Node-A", "all": ["Node-A", "Node-B", "Node-C", "DIRECT"]},
                     "Node-A": {"type": "AnyTLS", "udp": True},
                     "Node-B": {"type": "AnyTLS", "udp": True},
+                    "Node-C": {"type": "AnyTLS", "udp": True},
                     "DIRECT": {"type": "Direct", "udp": True},
                 }
             }
 
-        def test_proxy_delay(self, name: str, url: str = "", timeout: int = 3500):
-            return {"Node-A": 60, "Node-B": 110}.get(name)
+        def test_proxy_delay(self, name: str, url: str = "", timeout: int = 2500):
+            return {"Node-A": 30, "Node-B": 40, "Node-C": 50}.get(name)
 
         def select_proxy(self, group: str, name: str):
             return None
 
         def get_connections(self):
             tick_counter["n"] += 1
-            mode_now = applied_modes[-1][0] if applied_modes else "smart"
-            has_pin = bool(applied_modes[-1][1]) if applied_modes else False
-            # Make smart_pin_v4 fastest (5 MB/s)
-            step = 5 * 1024 * 1024 if (mode_now == "smart" and has_pin) else 1 * 1024 * 1024
+            mode_now, hosts_now, stack_now = applied_history[-1] if applied_history else ("smart", {}, "mixed")
+            # Make Round-2 system stack beat mixed on the Round-1 winning strategy
+            if mode_now == "global" and stack_now == "system":
+                step = 8 * 1024 * 1024
+            elif mode_now == "global":
+                step = 5 * 1024 * 1024
+            else:
+                step = 1 * 1024 * 1024
             return {
                 "connections": [
                     {
@@ -467,14 +485,32 @@ def test_benchmark_delta_and_run_winner_selection(tmp_path: Path) -> None:
                 ]
             }
 
+    # Verify cluster diversity picks Node-A (cluster 1) and Node-C (cluster 2) before duplicate Node-B (cluster 1)
+    verge_dir = tmp_path / "verge-clusters"
+    verge_dir.mkdir()
+    (verge_dir / "clash-verge.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "proxies": [
+                    {"name": "Node-A", "server": "s1.example.invalid", "port": 443},
+                    {"name": "Node-B", "server": "s1.example.invalid", "port": 443},
+                    {"name": "Node-C", "server": "s2.example.invalid", "port": 443},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, diversified = benchmark._select_top_leaf_nodes(_BenchClient(), limit=2, clash_verge_dir=str(verge_dir))
+    assert [name for name, _ in diversified] == ["Node-A", "Node-C"]
+
     state_file = tmp_path / "benchmark_state.json"
     cfg_file = tmp_path / "config.local.json"
     fake_edges = {
         "domain": "assets1.xboxlive.com",
-        "ipv4_edges": [{"ip": "198.51.100.42", "ip_version": 4, "http_code": 404, "tcp_ms": 20.0, "ttfb_ms": 55.0, "ok": True}],
-        "ipv6_edges": [],
-        "best_ipv4": {"ip": "198.51.100.42", "ip_version": 4, "http_code": 404, "tcp_ms": 20.0, "ttfb_ms": 55.0, "ok": True},
-        "best_ipv6": None,
+        "ipv4_edges": [],
+        "ipv6_edges": [{"ip": "2001:db8::42", "ip_version": 6, "http_code": 404, "tcp_ms": 20.0, "ttfb_ms": 55.0, "ok": True}],
+        "best_ipv4": None,
+        "best_ipv6": {"ip": "2001:db8::42", "ip_version": 6, "http_code": 404, "tcp_ms": 20.0, "ttfb_ms": 55.0, "ok": True},
     }
     res = benchmark.run_benchmark(
         cfg,
@@ -482,14 +518,19 @@ def test_benchmark_delta_and_run_winner_selection(tmp_path: Path) -> None:
         cfg_path=cfg_file,
         sample_seconds=2,
         warmup_seconds=0,
+        top_nodes_limit=2,
+        tune_tun_stack=True,
         state_path=state_file,
         probe_fn=lambda iface, domain: fake_edges,
-        apply_fn=lambda c, cl: applied_modes.append((c.mode, dict(c.cdn_hosts))) or {"ok": True},
+        apply_fn=lambda c, cl: applied_history.append((c.mode, dict(c.cdn_hosts), c.tun_stack)) or {"ok": True},
         flush_fn=lambda cl, c, force_all_cdn=True: 1,
         sleep_fn=lambda _: None,
     )
     assert res["phase"] == "done"
     assert res["xbox_idle"] is False
-    assert res["winner"]["id"] == "smart_pin_v4"
-    assert res["winner"]["cdn_hosts"]["assets1.xboxlive.com"] == "198.51.100.42"
+    assert any(r["round"] == 2 and r["tun_stack"] == "system" for r in res["results"])
+    assert res["winner"]["tun_stack"] == "system"
+    assert res["winner"]["anytls_disable_reuse"] is True
+    assert len(res["winner"]["samples_mbps"]) == 2
+    assert res["winner"]["p50_mbps"] > 0
     assert state_file.exists()

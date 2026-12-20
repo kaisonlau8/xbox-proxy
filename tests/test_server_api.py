@@ -226,6 +226,8 @@ def test_api_status_proxies_connections_rules_and_sse(server_env) -> None:
                     "block_quic": False,
                     "tcp_concurrent": False,
                     "cdn_doh_policy": False,
+                    "anytls_disable_reuse": False,
+                    "tun_stack": "system",
                     "cdn_hosts": {"assets1.xboxlive.com": "198.51.100.42"},
                 },
             )).json()
@@ -234,7 +236,12 @@ def test_api_status_proxies_connections_rules_and_sse(server_env) -> None:
             assert upd["config"]["block_quic"] is False
             assert upd["config"]["tcp_concurrent"] is False
             assert upd["config"]["cdn_doh_policy"] is False
+            assert upd["config"]["anytls_disable_reuse"] is False
+            assert upd["config"]["tun_stack"] == "system"
             assert upd["config"]["cdn_hosts"] == {"assets1.xboxlive.com": "198.51.100.42"}
+
+            bad_stack = await tc.post("/api/config", json={"tun_stack": "invalid_stack"})
+            assert bad_stack.status == 400
 
             # POST /api/gateway/up & down (mocked osascript, no popup!)
             up = await (await tc.post("/api/gateway/up")).json()
@@ -285,6 +292,39 @@ def test_detect_environment_cached_and_invalidated(server_env, monkeypatch: pyte
             assert calls["n"] == 1
             await tc.post("/api/config", json={"mode": "global"})
             assert calls["n"] == 2
+
+    asyncio.run(_run())
+
+
+def test_config_auto_reloads_on_disk_mtime_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from xbox_proxy.config import save_config
+
+    cfg_path = tmp_path / "config.local.json"
+    init_cfg = AppConfig(mode="smart", xbox_ip="192.168.1.103", clash_verge_dir=str(tmp_path / "missing"))
+    save_config(init_cfg, cfg_path)
+    monkeypatch.setattr(
+        "xbox_proxy.server.detect_environment",
+        lambda cfg, active_probe=False: {"config_updates": {}, "network": {}},
+    )
+    monkeypatch.setattr(
+        "xbox_proxy.server.get_ra_daemon_status",
+        lambda: {"running": False, "pid": None, "packets_sent": 0, "last_sent_at": None, "target_ll6": None, "prefixes": [], "error": None},
+    )
+    app = create_app(cfg=init_cfg, client=FakeMihomoClient(), config_path=cfg_path, enable_watcher=False)
+
+    async def _run() -> None:
+        async with TestClient(TestServer(app)) as tc:
+            st1 = await (await tc.get("/api/status")).json()
+            assert st1["mode"] == "smart"
+            # Simulate external CLI update with a distinct mtime
+            time.sleep(0.02)
+            ext_cfg = AppConfig(mode="global", tun_stack="system", xbox_ip="192.168.1.103", clash_verge_dir=str(tmp_path / "missing"))
+            save_config(ext_cfg, cfg_path)
+            st2 = await (await tc.get("/api/status")).json()
+            assert st2["mode"] == "global"
+            assert st2["config"]["tun_stack"] == "system"
 
     asyncio.run(_run())
 

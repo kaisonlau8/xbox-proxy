@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -91,6 +92,15 @@ _PREFERRED_GROUPS: tuple[str, ...] = (
     "AUTO",
     "auto",
 )
+
+VALID_TUN_STACKS = frozenset({"mixed", "system", "gvisor", "mips"})
+
+
+def _normalize_tun_stack(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip().lower()
+    return val if val in VALID_TUN_STACKS else ""
 
 _BUILTIN_PROXY_TYPES = frozenset(
     {
@@ -560,13 +570,22 @@ def transform_mihomo_config(raw_cfg: dict[str, Any], app_cfg: AppConfig) -> dict
     if hosts or "hosts" in cfg:
         cfg["hosts"] = hosts
 
-    # TUN dns-hijack (UDP + TCP port 53)
+    # TUN dns-hijack (UDP + TCP port 53) and optional stack override
     tun = cfg.get("tun")
     if not isinstance(tun, dict):
         tun = {}
         cfg["tun"] = tun
     existing_hijack = [str(x) for x in (tun.get("dns-hijack") or []) if x]
     tun["dns-hijack"] = _dedupe([*existing_hijack, "any:53", "tcp://any:53"])
+    tun_stack = _normalize_tun_stack(getattr(app_cfg, "tun_stack", ""))
+    if tun_stack:
+        tun["stack"] = tun_stack
+
+    # AnyTLS parallel stream unlock (disable outer TLS multiplexing across concurrent streams)
+    if getattr(app_cfg, "anytls_disable_reuse", True) and isinstance(cfg.get("proxies"), list):
+        for proxy in cfg["proxies"]:
+            if isinstance(proxy, dict) and str(proxy.get("type") or "").lower() == "anytls":
+                proxy["disable-reuse"] = True
 
     # SNI sniffer override (guards against leaked/poisoned DNS answers)
     if getattr(app_cfg, "enable_sniffer", True):
@@ -656,6 +675,8 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
     )
     enable_sniffer_json = json.dumps(bool(getattr(app_cfg, "enable_sniffer", True)))
     skip_domains_json = json.dumps(list(XBOX_SNIFFER_SKIP_DOMAINS), ensure_ascii=False)
+    anytls_disable_reuse_json = json.dumps(bool(getattr(app_cfg, "anytls_disable_reuse", True)))
+    tun_stack_json = json.dumps(_normalize_tun_stack(getattr(app_cfg, "tun_stack", "")))
 
     block = f"""{SCRIPT_BEGIN_MARKER}
 (function () {{
@@ -667,6 +688,8 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
   const enableSniffer = {enable_sniffer_json};
   const snifferSkipDomains = {skip_domains_json};
   const tcpConcurrent = {tcp_concurrent_json};
+  const anytlsDisableReuse = {anytls_disable_reuse_json};
+  const tunStack = {tun_stack_json};
   const cdnDohPolicy = {cdn_doh_policy_json};
   const cdnSuffixes = {cdn_suffixes_json};
   const cdnDohServers = {cdn_doh_json};
@@ -764,6 +787,17 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
 
     cfg.tun = cfg.tun || {{}};
     cfg.tun["dns-hijack"] = dedupe([...(cfg.tun["dns-hijack"] || []), ...xboxHijack]);
+    if (tunStack) {{
+      cfg.tun["stack"] = tunStack;
+    }}
+
+    if (anytlsDisableReuse && Array.isArray(cfg.proxies)) {{
+      for (const p of cfg.proxies) {{
+        if (p && typeof p === "object" && String(p.type || "").toLowerCase() === "anytls") {{
+          p["disable-reuse"] = true;
+        }}
+      }}
+    }}
 
     if (enableSniffer) {{
       const prevSniffer = cfg.sniffer && typeof cfg.sniffer === "object" ? cfg.sniffer : {{}};
@@ -828,6 +862,32 @@ def inject_script_js(existing_js: str, app_cfg: AppConfig) -> str:
     return block
 
 
+def _find_all_profile_scripts(verge_dir: Path) -> list[Path]:
+    """Return all existing type=='script' profile files referenced in profiles.yaml."""
+    profiles_yaml = verge_dir / "profiles.yaml"
+    if not profiles_yaml.exists():
+        return []
+    try:
+        data = yaml.safe_load(profiles_yaml.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for item in data.get("items") or []:
+        if not isinstance(item, dict) or item.get("type") != "script":
+            continue
+        file_name = item.get("file")
+        if not file_name:
+            continue
+        sp = verge_dir / "profiles" / str(file_name)
+        if sp.exists() and sp not in seen:
+            seen.add(sp)
+            out.append(sp)
+    return out
+
+
 def _find_active_profile_script(verge_dir: Path) -> Path | None:
     profiles_yaml = verge_dir / "profiles.yaml"
     if not profiles_yaml.exists():
@@ -860,7 +920,12 @@ def _find_active_profile_script(verge_dir: Path) -> Path | None:
     return script_path if script_path.exists() else None
 
 
-def _load_backup_meta() -> dict[str, str]:
+def _script_backup_name(script_path: Path) -> str:
+    digest = hashlib.sha1(str(script_path).encode("utf-8")).hexdigest()[:10]
+    return f"profile_script_{digest}.orig"
+
+
+def _load_backup_meta() -> dict[str, Any]:
     meta_path = BACKUP_DIR / _BACKUP_META_NAME
     if not meta_path.exists():
         return {}
@@ -871,7 +936,7 @@ def _load_backup_meta() -> dict[str, str]:
         return {}
 
 
-def _save_backup_meta(meta: dict[str, str]) -> None:
+def _save_backup_meta(meta: dict[str, Any]) -> None:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     atomic_write_text(BACKUP_DIR / _BACKUP_META_NAME, json.dumps(meta, indent=2) + "\n", mode=0o600)
 
@@ -893,12 +958,12 @@ def _backup_once(src: Path, backup_name: str) -> bool:
 
 
 def is_script_persisted(app_cfg: AppConfig) -> bool:
-    """Return True if Script.js or the active profile script contains xbox-proxy markers."""
+    """Return True if Script.js or any profile script contains xbox-proxy markers."""
     verge_dir = _resolve_clash_verge_dir(app_cfg)
     candidates = [verge_dir / "profiles" / "Script.js"]
-    active = _find_active_profile_script(verge_dir)
-    if active and active not in candidates:
-        candidates.append(active)
+    for sp in _find_all_profile_scripts(verge_dir):
+        if sp not in candidates:
+            candidates.append(sp)
     for path in candidates:
         try:
             if path.exists() and SCRIPT_BEGIN_MARKER in path.read_text(encoding="utf-8"):
@@ -1043,14 +1108,24 @@ def apply_clash_integration(
     else:
         warnings.append(f"Clash Verge profiles dir not found: {verge_dir / 'profiles'}")
 
-    # 2) Active profile script (from profiles.yaml)
-    active_script = _find_active_profile_script(verge_dir)
-    if active_script and active_script != global_script:
-        _backup_once(active_script, "active_profile_script.orig")
-        meta["active_script_path"] = str(active_script)
-        existing_text = active_script.read_text(encoding="utf-8")
-        atomic_write_text(active_script, inject_script_js(existing_text, app_cfg), mode=0o644)
-        profile_script_updated = True
+    # 2) All type=='script' profile files (so switching subscriptions keeps Xbox rules!)
+    profile_script_backups = meta.get("profile_script_backups")
+    if not isinstance(profile_script_backups, dict):
+        profile_script_backups = {}
+    all_profile_scripts = _find_all_profile_scripts(verge_dir)
+    updated_profile_scripts = 0
+    for sp in all_profile_scripts:
+        if sp == global_script:
+            continue
+        bak_name = _script_backup_name(sp)
+        _backup_once(sp, bak_name)
+        profile_script_backups[bak_name] = str(sp)
+        existing_text = sp.read_text(encoding="utf-8")
+        atomic_write_text(sp, inject_script_js(existing_text, app_cfg), mode=0o644)
+        updated_profile_scripts += 1
+    if profile_script_backups:
+        meta["profile_script_backups"] = profile_script_backups
+    profile_script_updated = updated_profile_scripts > 0
 
     # 3) dns_config.yaml
     dns_path = verge_dir / "dns_config.yaml"
@@ -1092,6 +1167,7 @@ def apply_clash_integration(
         "mode": app_cfg.mode,
         "script_updated": script_updated,
         "profile_script_updated": profile_script_updated,
+        "profile_scripts_updated_count": updated_profile_scripts,
         "dns_config_updated": dns_config_updated,
         "reloaded": reloaded,
         "flushed_connections": flushed_connections,
@@ -1127,17 +1203,45 @@ def restore_clash_integration(
         atomic_write_text(global_script, cleaned, mode=0o644)
         script_restored = True
 
-    # 2) Active profile script
+    # 2) All profile script files (restore from backups or strip markers)
+    restored_paths: set[Path] = set()
+    profile_script_backups = meta.get("profile_script_backups")
+    cleanup_extra_backups: list[str] = []
+    if isinstance(profile_script_backups, dict):
+        for bak_name, path_str in profile_script_backups.items():
+            sp = Path(path_str)
+            bak_path = BACKUP_DIR / bak_name
+            cleanup_extra_backups.append(bak_name)
+            if sp == global_script:
+                continue
+            if bak_path.exists():
+                atomic_write_text(sp, bak_path.read_text(encoding="utf-8"), mode=0o644)
+                profile_script_restored = True
+                restored_paths.add(sp)
+            elif sp.exists():
+                atomic_write_text(sp, remove_script_js(sp.read_text(encoding="utf-8")), mode=0o644)
+                profile_script_restored = True
+                restored_paths.add(sp)
+
+    # Legacy single active_profile_script.orig support
     active_path_str = meta.get("active_script_path")
     active_script = Path(active_path_str) if active_path_str else _find_active_profile_script(verge_dir)
     active_bak = BACKUP_DIR / "active_profile_script.orig"
-    if active_script and active_script != global_script:
+    if active_script and active_script != global_script and active_script not in restored_paths:
         if active_bak.exists():
             atomic_write_text(active_script, active_bak.read_text(encoding="utf-8"), mode=0o644)
             profile_script_restored = True
+            restored_paths.add(active_script)
         elif active_script.exists():
-            cleaned = remove_script_js(active_script.read_text(encoding="utf-8"))
-            atomic_write_text(active_script, cleaned, mode=0o644)
+            atomic_write_text(active_script, remove_script_js(active_script.read_text(encoding="utf-8")), mode=0o644)
+            profile_script_restored = True
+            restored_paths.add(active_script)
+
+    # Strip markers from any remaining profile scripts discovered in profiles.yaml
+    for sp in _find_all_profile_scripts(verge_dir):
+        if sp != global_script and sp not in restored_paths:
+            cleaned = remove_script_js(sp.read_text(encoding="utf-8"))
+            atomic_write_text(sp, cleaned, mode=0o644)
             profile_script_restored = True
 
     # 3) dns_config.yaml
@@ -1168,6 +1272,7 @@ def restore_clash_integration(
             "dns_config.yaml.orig",
             "clash-verge.yaml.orig",
             _BACKUP_META_NAME,
+            *cleanup_extra_backups,
         ):
             fp = BACKUP_DIR / name
             if fp.exists():

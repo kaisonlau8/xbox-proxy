@@ -115,11 +115,17 @@ ISP 下发的 IPv6 前缀可能动态变化，Xbox 也会轮换 SLAAC 临时地�
 在 `smart` 模式下，如果 `sniffer` 覆写了目标域名且上游 DNS 使用海外公共解析器，游戏下载 CDN（如 `assets1.xboxlive.com`）可能被调度至跨洲高延迟边缘节点。`xbox-proxy` 结合以下机制保障下载吞吐：
 1. **CDN 定向 DoH 策略 (`cdn_doh_policy: true`)**：将常见 Xbox 下载 CDN 后缀写入 Mihomo `dns.nameserver-policy`，仅使用国内直连 `https://223.5.5.5/dns-query#DIRECT` 解析，避免跨境 CDN 调度偏差。
 2. **TCP 并发竞速 (`tcp_concurrent: true`)**：启用 `tcp-concurrent: true`，在多 IP 应答时并发发起连接并保留最快响应链路。
-3. **实时多策略测速择优 (`benchmark.py` / 控制台「下载测速择优」)**：
+3. **两阶段多集群测速与栈自迭代 (`benchmark.py` / 控制台「下载测速择优」)**：
    - 并发探测 AliDNS（含 ECS 区域提示）与 DNSPod 返回的 IPv4/IPv6 边缘节点，测量 TCP 握手与首包 TTFB；
-   - 依次对 `smart_alidns`、`smart_pin_v4`、`smart_pin_v6` 以及延迟最低的前 2 个代理节点（`global`）做预热 + 实时 `compute_per_conn_delta` 吞吐采样；
-   - 自动将平均速率最高的策略写入 `data/config.local.json` 并热同步 Clash，同时断开旧下载连接使其平滑切换至最优路径。
-4. **探针缓存**：Web 控制台对 `detect_environment()` 增加 5 秒缓存（在配置/发现/网关操作时立即失效），显著降低空闲状态 CPU 占用。
+   - **第一阶段（资格赛）**：按 `(server, port)` 物理集群去重后从全量节点池筛选延迟最低的多集群候选节点（默认 `top_nodes=6`），与最佳 `smart` CDN 策略同场对比并记录 `samples_mbps`、`p50_mbps`、`min_mbps`；
+   - **第二阶段（TUN 协议栈 A/B 自迭代）**：在活跃下载时，对第一阶段胜出策略继续对比 `mixed` / `system` / `mips` 三种 `tun.stack`，保留持续平均带宽最高的组合；
+   - 自动将最佳策略写入 `data/config.local.json` 并热同步 Clash（`server.py` 通过 `mtime` 自动热加载配置变更），同时断开旧下载连接平滑切换。
+4. **高吞吐传输调优**：
+   - **`anytls_disable_reuse: true`**：对 `type == "anytls"` 节点自动注入 `disable-reuse: true`，避免多条 Xbox Range 并发流挤在同一条外层 TLS 连接内形成队头阻塞；
+   - **`tun_stack` 可配（默认 `mixed`）**：支持在控制台与配置中切换 `mixed` / `system` / `gvisor` / `mips`，降低用户态协议栈 CPU 瓶颈；
+   - **macOS 16 MB 高 BDP TCP 缓冲**：`ra_daemon.py up` 临时将 `autorcvbufmax`/`autosndbufmax` 调至 `16777216`（`recvspace`/`sendspace` `524288`），`down` 时从 `ra_state.json` 完整恢复原值；
+   - **全量 Script 持久化**：`apply_clash_integration()` 会同步备份并注入 `profiles.yaml` 中所有 `type == "script"` 的配置脚本，在 Clash Verge 切换订阅时不丢失 Xbox 优化与规则；
+   - **探针缓存**：Web 控制台对 `detect_environment()` 增加 5 秒缓存（在配置/发现/网关操作时立即失效），降低空闲状态 CPU 占用。
 
 ---
 

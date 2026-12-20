@@ -15,9 +15,11 @@ from aiohttp import web
 
 from .benchmark import load_benchmark_state, run_benchmark
 from .clash import (
+    VALID_TUN_STACKS,
     XBOX_GROUP_NAME,
     MihomoClient,
     MihomoError,
+    _normalize_tun_stack,
     apply_clash_integration,
     extract_xbox_group_info,
     extract_xbox_rules,
@@ -53,12 +55,32 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _safe_stat_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def _get_cfg(app: web.Application) -> AppConfig:
-    return app[_APP_STATE_KEY]["cfg"]
+    state = app[_APP_STATE_KEY]
+    cfg_path = app[_APP_CFG_PATH_KEY]
+    disk_mtime = _safe_stat_mtime_ns(cfg_path)
+    last_mtime = int(state.get("cfg_mtime_ns") or 0)
+    if disk_mtime and disk_mtime != last_mtime:
+        state["cfg"] = load_config(cfg_path)
+        state["cfg_mtime_ns"] = disk_mtime
+        state["env_cache"] = None
+        state["env_cache_ts"] = 0.0
+    return state["cfg"]
 
 
 def _set_cfg(app: web.Application, cfg: AppConfig) -> None:
     app[_APP_STATE_KEY]["cfg"] = cfg
+
+
+def _mark_cfg_mtime(app: web.Application) -> None:
+    app[_APP_STATE_KEY]["cfg_mtime_ns"] = _safe_stat_mtime_ns(app[_APP_CFG_PATH_KEY])
 
 
 def _get_client(app: web.Application) -> MihomoClient:
@@ -295,8 +317,20 @@ async def handle_config_update(request: web.Request) -> web.Response:
             continue
         if key == "mihomo_secret" and (val is None or val == ""):
             continue
-        if key in ("enable_sniffer", "block_quic", "enable_pf_nat", "tcp_concurrent", "cdn_doh_policy"):
+        if key in ("enable_sniffer", "block_quic", "enable_pf_nat", "tcp_concurrent", "cdn_doh_policy", "anytls_disable_reuse"):
             new_data[key] = bool(val)
+            continue
+        if key == "tun_stack":
+            if val in ("", None):
+                new_data[key] = ""
+            else:
+                norm = _normalize_tun_stack(str(val))
+                if not norm:
+                    return web.json_response(
+                        {"ok": False, "error": f"Invalid tun_stack; choose from {sorted(VALID_TUN_STACKS)}"},
+                        status=400,
+                    )
+                new_data[key] = norm
             continue
         if key == "cdn_hosts":
             if not isinstance(val, dict):
@@ -319,6 +353,7 @@ async def handle_config_update(request: web.Request) -> web.Response:
     updated_cfg = AppConfig.from_dict(new_data)
     _set_cfg(app, updated_cfg)
     save_config(updated_cfg, app[_APP_CFG_PATH_KEY])
+    _mark_cfg_mtime(app)
     _invalidate_env_cache(app)
 
     # Re-apply Clash rules if already installed
@@ -341,6 +376,7 @@ async def handle_discover(request: web.Request) -> web.Response:
     updated_cfg = _merge_config_updates(cfg, updates)
     _set_cfg(app, updated_cfg)
     save_config(updated_cfg, app[_APP_CFG_PATH_KEY])
+    _mark_cfg_mtime(app)
     _invalidate_env_cache(app)
 
     new_guas = set(updated_cfg.xbox_guas) - old_guas
@@ -372,6 +408,7 @@ async def handle_clash_apply(request: web.Request) -> web.Response:
         cfg = AppConfig.from_dict(cfg_data)
         _set_cfg(app, cfg)
         save_config(cfg, app[_APP_CFG_PATH_KEY])
+        _mark_cfg_mtime(app)
 
     client = _get_client(app)
     async with app[_APP_APPLY_LOCK_KEY]:
@@ -593,8 +630,10 @@ async def handle_benchmark_start(request: web.Request) -> web.Response:
     try:
         duration = max(1, min(60, int(body.get("duration") or 8)))
         warmup = max(0, min(15, int(body.get("warmup") if body.get("warmup") is not None else 2)))
+        top_nodes = max(1, min(12, int(body.get("top_nodes") if body.get("top_nodes") is not None else 5)))
+        tune_stack = bool(body.get("tune_stack") if body.get("tune_stack") is not None else True)
     except (TypeError, ValueError):
-        return web.json_response({"ok": False, "error": "Invalid duration or warmup"}, status=400)
+        return web.json_response({"ok": False, "error": "Invalid benchmark parameters"}, status=400)
 
     stop_event = threading.Event()
     state["benchmark_stop_event"] = stop_event
@@ -607,6 +646,7 @@ async def handle_benchmark_start(request: web.Request) -> web.Response:
 
     def _update_cfg(new_cfg: AppConfig) -> None:
         state["cfg"] = new_cfg
+        state["cfg_mtime_ns"] = _safe_stat_mtime_ns(cfg_path)
         _invalidate_env_cache(app)
 
     def _worker() -> None:
@@ -616,6 +656,8 @@ async def handle_benchmark_start(request: web.Request) -> web.Response:
             cfg_path=cfg_path,
             sample_seconds=duration,
             warmup_seconds=warmup,
+            top_nodes_limit=top_nodes,
+            tune_tun_stack=tune_stack,
             stop_event=stop_event,
             update_cfg_cb=_update_cfg,
             on_state=_on_state,
@@ -713,6 +755,7 @@ async def _ndp_watcher_loop(app: web.Application) -> None:
             updated_cfg = _merge_config_updates(cfg, updates)
             _set_cfg(app, updated_cfg)
             save_config(updated_cfg, app[_APP_CFG_PATH_KEY])
+            _mark_cfg_mtime(app)
 
             if new_guas:
                 client = _get_client(app)
@@ -765,6 +808,7 @@ def create_app(
     app = web.Application(middlewares=[_static_no_cache_middleware])
     app[_APP_STATE_KEY] = {
         "cfg": cfg if cfg is not None else load_config(config_path),
+        "cfg_mtime_ns": _safe_stat_mtime_ns(config_path),
         "env_cache": None,
         "env_cache_ts": 0.0,
         "benchmark_state": None,

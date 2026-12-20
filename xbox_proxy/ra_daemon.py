@@ -42,6 +42,13 @@ PF_ANCHOR_PATH = Path(f"/etc/pf.anchors/{PF_ANCHOR_NAME}")
 PF_CONF_PATH = Path("/etc/pf.conf")
 RA_LOG_PATH = DATA_DIR / "ra_daemon.log"
 
+HIGH_BDP_TCP_SYSCTLS: dict[str, int] = {
+    "net.inet.tcp.autorcvbufmax": 16777216,
+    "net.inet.tcp.autosndbufmax": 16777216,
+    "net.inet.tcp.recvspace": 524288,
+    "net.inet.tcp.sendspace": 524288,
+}
+
 _STOP_REQUESTED = False
 
 
@@ -340,18 +347,48 @@ def _stop_existing_daemon() -> None:
     RA_PID_PATH.unlink(missing_ok=True)
 
 
-def _setup_system_networking(cfg: AppConfig) -> None:
-    _run_cmd(
-        [
-            "sysctl",
-            "-w",
-            "net.inet.ip.forwarding=1",
-            "net.inet.ip.redirect=0",
-            "net.inet6.ip6.forwarding=1",
-            "net.inet6.ip6.redirect=0",
-        ],
-        timeout=5.0,
-    )
+def _load_saved_tcp_sysctls() -> dict[str, int]:
+    if not RA_STATE_PATH.exists():
+        return {}
+    try:
+        state = json.loads(RA_STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    raw = state.get("prev_tcp_sysctls")
+    if not isinstance(raw, dict):
+        return {}
+    saved: dict[str, int] = {}
+    for key in HIGH_BDP_TCP_SYSCTLS:
+        val = raw.get(key)
+        if isinstance(val, int) and val > 0:
+            saved[key] = val
+    return saved
+
+
+def _capture_current_tcp_sysctls() -> dict[str, int]:
+    captured: dict[str, int] = {}
+    for key in HIGH_BDP_TCP_SYSCTLS:
+        rc, out, _ = _run_cmd(["sysctl", "-n", key], timeout=2.0)
+        if rc == 0:
+            txt = out.strip()
+            if txt.isdigit() and int(txt) > 0:
+                captured[key] = int(txt)
+    return captured
+
+
+def _setup_system_networking(cfg: AppConfig) -> dict[str, int]:
+    prev_tcp = _load_saved_tcp_sysctls() or _capture_current_tcp_sysctls()
+    sysctl_args = [
+        "sysctl",
+        "-w",
+        "net.inet.ip.forwarding=1",
+        "net.inet.ip.redirect=0",
+        "net.inet6.ip6.forwarding=1",
+        "net.inet6.ip6.redirect=0",
+    ]
+    for key, val in HIGH_BDP_TCP_SYSCTLS.items():
+        sysctl_args.append(f"{key}={val}")
+    _run_cmd(sysctl_args, timeout=5.0)
     if cfg.iface and cfg.ula_gw:
         _run_cmd(
             ["ifconfig", cfg.iface, "inet6", _strip_zone(cfg.ula_gw), "prefixlen", "64", "alias"],
@@ -359,11 +396,17 @@ def _setup_system_networking(cfg: AppConfig) -> None:
         )
     if cfg.enable_pf_nat and cfg.iface and cfg.xbox_ip:
         _install_pf_nat(cfg.iface, cfg.xbox_ip)
+    return prev_tcp
 
 
-def _run_daemon_loop(cfg: AppConfig, interval: int = 30) -> int:
+def _run_daemon_loop(
+    cfg: AppConfig,
+    interval: int = 30,
+    prev_tcp_sysctls: dict[str, int] | None = None,
+) -> int:
     global _STOP_REQUESTED
     _STOP_REQUESTED = False
+    saved_tcp = dict(prev_tcp_sysctls) if prev_tcp_sysctls is not None else _load_saved_tcp_sysctls()
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         global _STOP_REQUESTED
@@ -399,6 +442,7 @@ def _run_daemon_loop(cfg: AppConfig, interval: int = 30) -> int:
                 "packets_sent": packets_sent,
                 "last_sent_at": last_sent_at,
                 "error": error,
+                "prev_tcp_sysctls": saved_tcp,
             }
         )
 
@@ -477,6 +521,7 @@ def _run_daemon_loop(cfg: AppConfig, interval: int = 30) -> int:
                 "packets_sent": packets_sent,
                 "last_sent_at": last_sent_at,
                 "error": None,
+                "prev_tcp_sysctls": saved_tcp,
             }
         )
         RA_PID_PATH.unlink(missing_ok=True)
@@ -490,7 +535,7 @@ def cmd_up(cfg: AppConfig, daemonize: bool = False, interval: int = 30) -> int:
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     _stop_existing_daemon()
-    _setup_system_networking(cfg)
+    prev_tcp = _setup_system_networking(cfg)
 
     if daemonize:
         pid = os.fork()
@@ -507,7 +552,7 @@ def cmd_up(cfg: AppConfig, daemonize: bool = False, interval: int = 30) -> int:
         os.close(devnull)
         os.close(log_fd)
 
-    return _run_daemon_loop(cfg, interval=interval)
+    return _run_daemon_loop(cfg, interval=interval, prev_tcp_sysctls=prev_tcp)
 
 
 def cmd_down(cfg: AppConfig) -> int:
@@ -520,6 +565,7 @@ def cmd_down(cfg: AppConfig) -> int:
     mac_ether = _resolve_usable_mac(cfg.mac_ether, det_mac)
     src_ll6 = _strip_zone(cfg.mac_ll6 or det_ll6)
     target_ll6 = _strip_zone(cfg.xbox_ll6)
+    prev_tcp = _load_saved_tcp_sysctls()
 
     if not target_ll6 and RA_STATE_PATH.exists():
         try:
@@ -529,6 +575,8 @@ def cmd_down(cfg: AppConfig) -> int:
             pass
 
     _stop_existing_daemon()
+    if not prev_tcp:
+        prev_tcp = _load_saved_tcp_sysctls()
 
     pio, rio, dns_ips = _ra_lists_from_cfg(cfg)
     if target_ll6 and mac_ether and not is_redacted_mac(mac_ether) and src_ll6:
@@ -543,16 +591,17 @@ def cmd_down(cfg: AppConfig) -> int:
     if iface and cfg.ula_gw:
         _run_cmd(["ifconfig", iface, "inet6", _strip_zone(cfg.ula_gw), "-alias"], timeout=5.0)
     _run_cmd(["pfctl", "-a", PF_ANCHOR_NAME, "-F", "all"], timeout=5.0)
-    _run_cmd(
-        [
-            "sysctl",
-            "-w",
-            "net.inet.ip.forwarding=0",
-            "net.inet.ip.redirect=1",
-            "net.inet6.ip6.redirect=1",
-        ],
-        timeout=5.0,
-    )
+    restore_args = [
+        "sysctl",
+        "-w",
+        "net.inet.ip.forwarding=0",
+        "net.inet.ip.redirect=1",
+        "net.inet6.ip6.redirect=1",
+    ]
+    for key, val in prev_tcp.items():
+        if key in HIGH_BDP_TCP_SYSCTLS and isinstance(val, int) and val > 0:
+            restore_args.append(f"{key}={val}")
+    _run_cmd(restore_args, timeout=5.0)
     _write_state(
         {
             "running": False,
@@ -565,6 +614,7 @@ def cmd_down(cfg: AppConfig) -> int:
             "packets_sent": 0,
             "last_sent_at": None,
             "error": None,
+            "prev_tcp_sysctls": {},
         }
     )
     return 0

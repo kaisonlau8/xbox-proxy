@@ -223,13 +223,19 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
             )
 
     if not args.json:
-        print(f"Starting Xbox CDN & strategy benchmark (duration={args.duration}s, warmup={args.warmup}s)...")
+        print(
+            f"Starting Xbox CDN & 2-stage tournament benchmark "
+            f"(duration={args.duration}s, warmup={args.warmup}s, "
+            f"top_nodes={args.top_nodes}, tune_stack={not args.no_stack_tune})..."
+        )
     final = run_benchmark(
         cfg,
         client,
         cfg_path=LOCAL_CONFIG_PATH,
         sample_seconds=args.duration,
         warmup_seconds=args.warmup,
+        top_nodes_limit=args.top_nodes,
+        tune_tun_stack=not args.no_stack_tune,
         on_state=_progress,
     )
     if args.json:
@@ -240,7 +246,9 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     for row in final.get("results") or []:
         mark = "  <-- WINNER" if final.get("winner") and row["id"] == final["winner"]["id"] else ""
         print(
-            f"  {row['id']:15s}  avg={row['avg_MBps']:.3f} MB/s ({row['avg_mbps']:.2f} Mbps)  "
+            f"  [R{row.get('round', 1)}] {row['id']:28s}  stack={row.get('tun_stack', '-'):6s}  "
+            f"avg={row['avg_MBps']:.3f} MB/s ({row['avg_mbps']:.2f} Mbps)  "
+            f"p50={row.get('p50_mbps', 0.0):.2f}  min={row.get('min_mbps', 0.0):.2f}  "
             f"peak={row['peak_MBps']:.3f} MB/s  dl={row['downloaded_MB']:.2f} MB  "
             f"conns={row['active_conns']}{mark}"
         )
@@ -294,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bench = sub.add_parser("benchmark", help="Probe CDN edges and benchmark Xbox download strategies")
     p_bench.add_argument("--duration", type=int, default=8)
     p_bench.add_argument("--warmup", type=int, default=2)
+    p_bench.add_argument("--top-nodes", type=int, default=6)
+    p_bench.add_argument("--no-stack-tune", action="store_true")
     p_bench.add_argument("--json", action="store_true")
     p_bench.set_defaults(func=_cmd_benchmark)
 

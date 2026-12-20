@@ -20,7 +20,17 @@ from xbox_proxy.detector import (
     parse_arp_for_ip,
     parse_ndp_for_mac,
 )
-from xbox_proxy.ra_daemon import _resolve_usable_mac, build_pio, build_ra, build_rdnss, build_rio
+from xbox_proxy import ra_daemon
+from xbox_proxy.ra_daemon import (
+    HIGH_BDP_TCP_SYSCTLS,
+    _resolve_usable_mac,
+    _setup_system_networking,
+    build_pio,
+    build_ra,
+    build_rdnss,
+    build_rio,
+    cmd_down,
+)
 
 
 def test_normalize_mac() -> None:
@@ -68,6 +78,12 @@ def test_app_config_lan_cidr_and_roundtrip() -> None:
     assert custom.cdn_doh_policy is False
     assert custom.cdn_hosts == {"assets1.xboxlive.com": "198.51.100.10"}
     assert AppConfig.from_dict({"cdn_hosts": ["not-a-dict"]}).cdn_hosts == {}
+    assert reloaded.anytls_disable_reuse is True
+    assert reloaded.tun_stack == "mixed"
+    assert AppConfig.from_dict({"tun_stack": "SYSTEM"}).tun_stack == "system"
+    assert AppConfig.from_dict({"tun_stack": "invalid"}).tun_stack == "mixed"
+    assert AppConfig.from_dict({"tun_stack": ""}).tun_stack == ""
+    assert AppConfig.from_dict({"anytls_disable_reuse": False}).anytls_disable_reuse is False
 
 
 def test_build_pio_layout() -> None:
@@ -275,3 +291,53 @@ def test_has_arp_entry_and_ra_daemon_ll6_fallback() -> None:
     assert res_stopped["network"]["xbox_arp_present"] is True
     assert res_stopped["network"]["xbox_ndp_present"] is False
     assert "xbox_ll6" not in res_stopped["config_updates"]
+
+
+def test_tcp_buffer_tuning_save_and_restore(tmp_path) -> None:
+    state_file = tmp_path / "ra_state.json"
+    calls: list[list[str]] = []
+
+    original_values = {
+        "net.inet.tcp.autorcvbufmax": "4194304",
+        "net.inet.tcp.autosndbufmax": "4194304",
+        "net.inet.tcp.recvspace": "131072",
+        "net.inet.tcp.sendspace": "131072",
+    }
+
+    def fake_run(argv: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+        calls.append(list(argv))
+        if argv[:2] == ["sysctl", "-n"]:
+            return 0, original_values.get(argv[2], "0") + "\n", ""
+        return 0, "", ""
+
+    cfg = AppConfig(iface="en0", xbox_ip="192.168.1.103", enable_pf_nat=False, ula_gw="")
+    with mock.patch.object(ra_daemon, "RA_STATE_PATH", state_file), mock.patch.object(
+        ra_daemon, "_run_cmd", side_effect=fake_run
+    ):
+        prev = _setup_system_networking(cfg)
+
+    assert prev == {k: int(v) for k, v in original_values.items()}
+    write_call = next(c for c in calls if c[:2] == ["sysctl", "-w"])
+    for key, val in HIGH_BDP_TCP_SYSCTLS.items():
+        assert f"{key}={val}" in write_call
+
+    # Save state and verify cmd_down restores original TCP sysctls
+    state_file.write_text(
+        '{"running": true, "prev_tcp_sysctls": {"net.inet.tcp.autorcvbufmax": 4194304, '
+        '"net.inet.tcp.autosndbufmax": 4194304, "net.inet.tcp.recvspace": 131072, '
+        '"net.inet.tcp.sendspace": 131072}}\n',
+        encoding="utf-8",
+    )
+    calls.clear()
+    with mock.patch.object(ra_daemon, "RA_STATE_PATH", state_file), mock.patch.object(
+        ra_daemon, "_run_cmd", side_effect=fake_run
+    ), mock.patch.object(ra_daemon, "_stop_existing_daemon"), mock.patch.object(
+        ra_daemon, "_read_iface_mac_and_ll6", return_value=("", "")
+    ), mock.patch("os.geteuid", return_value=0):
+        rc = cmd_down(cfg)
+
+    assert rc == 0
+    restore_call = next(c for c in calls if c[:2] == ["sysctl", "-w"])
+    assert "net.inet.ip.forwarding=0" in restore_call
+    for key, val in original_values.items():
+        assert f"{key}={val}" in restore_call
