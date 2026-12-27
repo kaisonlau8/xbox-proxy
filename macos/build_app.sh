@@ -104,6 +104,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RES_ROOT="$(cd "${BACKEND_ROOT}/.." && pwd)"
 export PYTHONPATH="${BACKEND_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTHONDONTWRITEBYTECODE=1
 if [[ -n "${PYTHON:-}" ]]; then
   PY_BIN="${PYTHON}"
 elif [[ -x "${RES_ROOT}/python/bin/python3" ]]; then
@@ -111,7 +112,7 @@ elif [[ -x "${RES_ROOT}/python/bin/python3" ]]; then
 else
   PY_BIN="python3"
 fi
-exec "${PY_BIN}" -m xbox_proxy "$@"
+exec "${PY_BIN}" -B -m xbox_proxy "$@"
 EOF
 chmod 755 "${BACKEND_DIR}/bin/xbox-proxy"
 
@@ -173,9 +174,9 @@ if [[ "${BUNDLE_PYTHON}" -eq 1 ]]; then
     find "${PY_DST}" -name "direct_url.json" -delete
     find "${PY_DST}" -name "RECORD" -delete
 
-    # Verify bundled Python runs cleanly with zero host PYTHONPATH
-    env -i PATH="/usr/bin:/bin" PYTHONPATH="${BACKEND_DIR}" \
-      "${PY_DST}/bin/python3" -c "import aiohttp, yaml, xbox_proxy; print('Bundled runtime OK:', xbox_proxy.__version__)"
+    # Verify bundled Python runs cleanly with zero host PYTHONPATH and zero .pyc writes
+    env -i PATH="/usr/bin:/bin" PYTHONPATH="${BACKEND_DIR}" PYTHONDONTWRITEBYTECODE=1 \
+      "${PY_DST}/bin/python3" -B -c "import aiohttp, yaml, xbox_proxy; print('Bundled runtime OK:', xbox_proxy.__version__)"
   else
     echo "Warning: standalone Python not found; app will fall back to system/Homebrew python3" >&2
   fi

@@ -155,12 +155,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: resolved.python)
-        proc.arguments = ["-m", "xbox_proxy", "serve", "--host", consoleHost, "--port", String(consolePort)]
+        proc.arguments = ["-B", "-m", "xbox_proxy", "serve", "--host", consoleHost, "--port", String(consolePort)]
         proc.currentDirectoryURL = URL(fileURLWithPath: resolved.backendRoot)
 
         var env = ProcessInfo.processInfo.environment
         env["PYTHONPATH"] = resolved.backendRoot
         env["XBOX_PROXY_DATA_DIR"] = dataDirURL.path
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         proc.environment = env

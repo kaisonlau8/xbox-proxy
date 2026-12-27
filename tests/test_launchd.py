@@ -21,6 +21,7 @@ def test_plist_builders_and_xml_roundtrip(tmp_path: Path) -> None:
     assert srv["KeepAlive"] is True
     assert srv["ThrottleInterval"] == 5
     assert srv["EnvironmentVariables"]["XBOX_PROXY_DATA_DIR"] == str(data_dir)
+    assert srv["EnvironmentVariables"]["PYTHONDONTWRITEBYTECODE"] == "1"
     assert srv["ProgramArguments"] == [
         "/opt/py/python3",
         "-m",

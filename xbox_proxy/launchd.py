@@ -113,6 +113,7 @@ def build_server_plist(
         "EnvironmentVariables": {
             "PYTHONPATH": str(backend_root),
             "XBOX_PROXY_DATA_DIR": str(data_dir),
+            "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         },
@@ -149,6 +150,7 @@ def build_gateway_plist(
         "EnvironmentVariables": {
             "PYTHONPATH": str(backend_root),
             "XBOX_PROXY_DATA_DIR": str(data_dir),
+            "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
             "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         },
