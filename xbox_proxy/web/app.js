@@ -214,10 +214,20 @@ function renderStatus() {
     setPill("pill-v4", "idle", "IPv4 未转发");
   }
 
-  if (ra.running && net.ula_alias_active) {
+  const ulaRouteOk = net.ula_alias_active && net.ula_route_active !== false;
+  if (ra.running && ulaRouteOk && !ra.error && net.xbox_ndp_present) {
     setPill("pill-v6", "ok", "IPv6 单播 RA");
   } else if (ra.running || net.ula_alias_active) {
-    setPill("pill-v6", "warn", ra.running ? "RA 运行中 (缺 ULA)" : "ULA 已添加 (RA 未启)");
+    const reason = !net.ula_alias_active
+      ? "RA 运行中 (缺 ULA)"
+      : net.ula_route_active === false
+      ? "ULA 路由异常 (回环 TUN)"
+      : ra.error
+      ? "RA 运行中 (NDP 失联)"
+      : !ra.running
+      ? "ULA 已添加 (RA 未启)"
+      : "RA 运行中 (等待 Xbox NDP)";
+    setPill("pill-v6", "warn", reason);
   } else {
     setPill("pill-v6", "idle", "IPv6 RA 未运行");
   }
@@ -241,7 +251,7 @@ function renderStatus() {
 
   // Topology SVG nodes
   const xboxReady = Boolean(net.xbox_arp_present);
-  const v6Ready = Boolean(net.xbox_ndp_present || cfg.xbox_ll6);
+  const v6Ready = Boolean(net.xbox_ndp_present);
   const guaCount = Array.isArray(cfg.xbox_guas) ? cfg.xbox_guas.length : 0;
 
   setNodeState("node-xbox", xboxReady ? "active" : "");
@@ -336,14 +346,22 @@ function renderStatus() {
       detail: `forwarding=${net.ipv6_forwarding ? 1 : 0}, redirect=${net.ipv6_redirect ? 1 : 0}`,
     },
     {
-      label: "专属 ULA 网关别名已绑定",
-      state: net.ula_alias_active ? "ok" : "warn",
-      detail: net.ula_alias_active ? `${cfg.ula_gw || ""}` : "启动双栈网关后自动添加",
+      label: "专属 ULA 网关别名与直连路由",
+      state: net.ula_alias_active && net.ula_route_active !== false ? "ok" : "warn",
+      detail: !net.ula_alias_active
+        ? "启动双栈网关后自动添加"
+        : net.ula_route_active === false
+        ? `${cfg.ula_gw || ""} (警告: ${cfg.ula_prefix || "ULA"} 未直连 ${cfg.iface || "en0"})`
+        : `${cfg.ula_gw || ""} -> ${cfg.iface || "en0"}`,
     },
     {
       label: "单播 RA 守护进程运行中",
-      state: ra.running ? "ok" : "warn",
-      detail: ra.running ? `PID ${ra.pid} · 已发 ${ra.packets_sent || 0} 包` : (ra.error || "未启动"),
+      state: ra.running && !ra.error ? "ok" : "warn",
+      detail: ra.running
+        ? ra.error
+          ? `PID ${ra.pid} · ${ra.error}`
+          : `PID ${ra.pid} · 已发 ${ra.packets_sent || 0} 包`
+        : ra.error || "未启动",
     },
     {
       label: "Xbox 在线探测 (ARP / NDP)",
@@ -1150,6 +1168,78 @@ function bindEvents() {
       btn.disabled = false;
     }
   });
+
+  // launchd KeepAlive & Boot Auto-Start controls
+  async function refreshAutostartStatus() {
+    const note = $("autostart-status-note");
+    if (!note) return;
+    try {
+      const res = await apiFetch("/api/autostart/status");
+      const as = (res && res.autostart) || {};
+      const srv = as.server || {};
+      const gw = as.gateway || {};
+      const app = as.app || {};
+      const parts = [
+        `控制台:${srv.installed ? (srv.loaded ? "保活中" : "已安装") : "未启用"}`,
+        `双栈网关:${gw.installed ? (gw.loaded ? "开机保活中" : "已安装") : "未启用"}`,
+      ];
+      if (app.app_bundle_exists) {
+        parts.push(`桌面应用:${app.installed ? "登录自启" : "未启用"}`);
+      }
+      note.textContent = parts.join(" · ");
+    } catch (_) {
+      note.textContent = "无法读取 launchd 状态";
+    }
+  }
+  refreshAutostartStatus();
+
+  if ($("btn-autostart-install")) {
+    $("btn-autostart-install").addEventListener("click", async () => {
+      const btn = $("btn-autostart-install");
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/autostart/install", {
+          method: "POST",
+          body: JSON.stringify({ include_gateway: true, include_app: true }),
+        });
+        await refreshAutostartStatus();
+        if (res.ok) {
+          showToast("已启用 launchd 进程保活与开机自启动", "ok");
+        } else if (res.cancelled) {
+          showToast("已取消管理员授权，仅启用了用户级保活", "warn");
+        } else {
+          showToast(`部分启用失败：${(res.warnings || []).join("; ") || "未知错误"}`, "warn");
+        }
+      } catch (err) {
+        showToast(`启用开机自启失败：${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if ($("btn-autostart-uninstall")) {
+    $("btn-autostart-uninstall").addEventListener("click", async () => {
+      const btn = $("btn-autostart-uninstall");
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/autostart/uninstall", {
+          method: "POST",
+          body: JSON.stringify({ include_gateway: true }),
+        });
+        await refreshAutostartStatus();
+        if (res.ok) {
+          showToast("已关闭所有 launchd 保活与开机自启动服务", "ok");
+        } else {
+          showToast(`关闭未完全成功：${(res.warnings || []).join("; ") || "请检查权限"}`, "warn");
+        }
+      } catch (err) {
+        showToast(`关闭开机自启失败：${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
 
   // Config form dirty tracking & submit
   const form = $("config-form");

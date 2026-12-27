@@ -139,6 +139,22 @@ def server_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "xbox_proxy.server.run_with_osascript",
         lambda argv, timeout=90: {"ok": True, "cancelled": False, "stdout": "ok", "stderr": "", "sudo_cmd": f"sudo {' '.join(argv)}"},
     )
+    monkeypatch.setattr(
+        "xbox_proxy.server.get_autostart_status",
+        lambda: {
+            "server": {"installed": True, "loaded": True, "pid": 111},
+            "gateway": {"installed": True, "loaded": True, "pid": 222},
+            "app": {"installed": True, "loaded": False, "app_bundle_exists": True},
+        },
+    )
+    monkeypatch.setattr(
+        "xbox_proxy.server.install_autostart",
+        lambda **kw: {"ok": True, "server_installed": True, "gateway_installed": True, "app_installed": True, "warnings": []},
+    )
+    monkeypatch.setattr(
+        "xbox_proxy.server.uninstall_autostart",
+        lambda **kw: {"ok": True, "warnings": []},
+    )
     cfg = AppConfig(
         mode="global",
         mac_ip="192.168.1.4",
@@ -259,6 +275,15 @@ def test_api_status_proxies_connections_rules_and_sse(server_env) -> None:
             assert up["ok"] is True
             down = await (await tc.post("/api/gateway/down")).json()
             assert down["ok"] is True
+
+            # launchd autostart API routes
+            as_st = await (await tc.get("/api/autostart/status")).json()
+            assert as_st["ok"] is True
+            assert as_st["autostart"]["gateway"]["loaded"] is True
+            as_in = await (await tc.post("/api/autostart/install", json={"include_gateway": True})).json()
+            assert as_in["ok"] is True
+            as_un = await (await tc.post("/api/autostart/uninstall", json={"include_gateway": True})).json()
+            assert as_un["ok"] is True
 
             # GET /api/events SSE (bounded via max_ticks=1)
             sse_resp = await tc.get("/api/events?max_ticks=1")

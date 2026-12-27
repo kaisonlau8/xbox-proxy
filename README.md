@@ -8,6 +8,13 @@
 
 ## 核心特性 / Highlights
 
+- **macOS 原生桌面应用 (`Xbox Proxy.app`)**：内置可重定位 Python 运行时、Apple HIG 圆角图标、原生 `WKWebView` 浏览器控制台窗口与菜单栏状态常驻；支持使用本机 Xcode 开发者证书一键编译深度签名（`./macos/build_app.sh --sign auto --install`）。
+- **进程保活与开机自启动 (`launchd`)**：通过 `LaunchAgent`（控制台 + 自动同步监听）与 `LaunchDaemon`（root 双栈旁路由网关）实现 `KeepAlive` 崩溃自动拉起与开机自启；控制台与 CLI 均支持一键启停。
+- **全场景自愈适配**：
+  - **Xbox 重启 / 换 IPv6**：`ra_daemon` 发包后主动校验 NDP 可达性，失联时发送 RFC 3810 **MLDv2 General Query** 主动唤醒 Xbox IPv6 协议栈并并发抓包捕获新 `fe80::`，无需手动在 Xbox 切换脱机/上线。
+  - **Xbox DHCP 换 IPv4**：自动按 MAC 跟踪最新 IPv4，热更新 `pf` NAT 规则并由监听协程同步 Mihomo `SRC-IP-CIDR`。
+  - **休眠唤醒 / Clash 重载自愈**：定时校验 `sysctl` 转发参数与 `fd58:626f:7836::/64 -> en0` 直连路由（防止回环 `utun`），并在 Clash Verge 重启或切订阅时自动补回规则与 `fake-ip-range6`。
+  - **上传速度与 MTU 兼容**：Mihomo TUN 自动开启 `endpoint-independent-nat: true`（Full-Cone NAT）与 `mtu: 1500` 安全上限，并强制对齐 `dns.fake-ip-range6` 与清理旧 Fake-IP 缓存。
 - **完整双栈透明代理 (IPv4 + IPv6)**：无需在 Xbox 上折腾不支持的代理设置，IPv4 走手动旁路由网关 + `dns-hijack`，IPv6 通过单播 RFC 4861/4191/8106 ICMPv6 RA + 专属 ULA 前缀（`fd58:626f:7836::/64`）与动态 NDP `/128` 同步全量接管。
 - **零侵入 Clash Verge Rev 集成**：通过 Unix socket 热加载 `PUT /configs?force=true` 立即生效，同时在 `Script.js` 中使用标记块安全持久化（不破坏既有规则），支持一键还原原始备份。
 - **三种路由模式**：
@@ -35,6 +42,17 @@ flowchart LR
 更详细的 RFC 4191 / RFC 6724 原理与排障说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 快速开始 / Quick Start
+
+### 方式 A：直接安装 macOS 应用（推荐）
+
+1. 从 [GitHub Releases](https://github.com/kaisonlau8/xbox-proxy/releases) 下载 `XboxProxy-v1.1.0-arm64.dmg`，将 `Xbox Proxy.app` 拖入 `/Applications`。
+   - 开源 Release 产物使用 ad-hoc 签名（不含任何个人证书信息），首次运行前可在终端执行 `xattr -cr "/Applications/Xbox Proxy.app"` 放行，或按下方命令使用自己的 Xcode 开发者证书本地重签：
+   ```bash
+   ./macos/build_app.sh --sign auto --install
+   ```
+2. 打开 `Xbox Proxy.app`（首次打开可在控制台「Xbox 配置与诊断」标签页点击 **「启用保活与开机自启」**）。
+
+### 方式 B：从源码运行
 
 ### 环境要求
 - macOS（已验证支持 Apple Silicon / Intel）
@@ -109,8 +127,12 @@ sudo ./bin/xbox-proxy gateway-up
 | `./bin/xbox-proxy benchmark [--duration 10] [--top-nodes 4] [--no-stack-tune] [--json]` | 否 | 探测 CDN 边缘并对比 `turbo` 多线聚合、单节点与 `mixed`/`gvisor` 栈 |
 | `./bin/xbox-proxy restore-clash` | 否 | 还原 `data/backups/` 中的原始 Clash 配置并热加载 |
 | `./bin/xbox-proxy serve [--host 127.0.0.1] [--port 9640] [--daemon\|--stop]` | 否 | 启停本地实时可视化控制台 |
-| `sudo ./bin/xbox-proxy gateway-up` | 是 | 开启内核转发、ULA 别名、`pf` NAT 与单播 IPv6 RA 守护进程 |
-| `sudo ./bin/xbox-proxy gateway-down` | 是 | 发送撤回 RA、停止守护进程、移除别名并恢复系统参数 |
+| `sudo ./bin/xbox-proxy gateway-up` | 是 | 开启内核转发、ULA 别名与直连路由、`pf` NAT 与单播 IPv6 RA 守护进程 |
+| `sudo ./bin/xbox-proxy gateway-down` | 是 | 发送撤回 RA、停止守护进程（含卸载 LaunchDaemon）、移除别名并恢复系统参数 |
+| `./bin/xbox-proxy autostart status [--json]` | 否 | 查看 `launchd` 控制台保活、root 网关开机自启与桌面应用登录自启状态 |
+| `./bin/xbox-proxy autostart install` | root 项弹窗 | 安装并启用 `launchd` `KeepAlive` 保活与开机/登录自启动 |
+| `./bin/xbox-proxy autostart uninstall` | root 项弹窗 | 卸载并清理全部 `launchd` 保活与自启动服务 |
+| `./macos/build_app.sh [--sign auto\|adhoc] [--install] [--dmg]` | 否 | 编译打包原生 Swift `Xbox Proxy.app`、生成图标、代码签名并构建 `.dmg` |
 
 ## 一键回滚 / Rollback
 
@@ -129,6 +151,8 @@ sudo ./bin/xbox-proxy gateway-down
 
 ## 常见问题 / Troubleshooting
 
+- **为什么 Xbox「详细网络统计信息」显示「上传速度不可用 / MTU 不可用」？**
+  常见于两个原因：① Mihomo TUN 默认关闭 Endpoint-Independent NAT（Full-Cone）或 `mtu` 过大（如 `9000`），导致 Xbox Teredo/QoS/MTU 探测回包被丢弃；② `ra_daemon` 尚未拿到 Xbox `fe80::` 导致 `speedtest.xboxlive.com` 的 Fake-IPv6 掉入主路由黑洞。`v1.1.0` 起已默认开启 `tun.endpoint-independent-nat: true`、`tun.mtu <= 1500`、`fake-ip-range6` 同步及 **MLDv2 General Query** 主动唤醒探测。
 - **为什么 Xbox 上 YouTube 等流媒体打不开或一直转圈？**
   当主路由器通过 DHCPv6 下发 DNS 时，Xbox 仍可能拿到被污染的公网 IP 并尝试直连 UDP 443（QUIC）。`xbox-proxy` 默认同时开启：
   1. Mihomo **SNI 域名嗅探覆写**（`sniffer`: `parse-pure-ip` + `override-destination`），从 TLS/HTTP/QUIC 握手还原真实域名并覆盖目标地址交给代理节点远端解析；

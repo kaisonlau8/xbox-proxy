@@ -35,6 +35,7 @@ from .config import (
     save_config,
 )
 from .detector import detect_environment, get_ra_daemon_status
+from .launchd import get_autostart_status, install_autostart, uninstall_autostart
 from .privilege import build_sudo_command, run_with_osascript
 
 logger = logging.getLogger(__name__)
@@ -599,7 +600,12 @@ async def handle_rules(request: web.Request) -> web.Response:
 async def _handle_gateway_action(request: web.Request, subcmd: str) -> web.Response:
     app = request.app
     launcher = str(PROJECT_ROOT / "bin" / "xbox-proxy")
-    result = await asyncio.to_thread(run_with_osascript, [launcher, subcmd], 90)
+    data_dir = str(app[_APP_CFG_PATH_KEY].parent)
+    result = await asyncio.to_thread(
+        run_with_osascript,
+        ["/usr/bin/env", f"XBOX_PROXY_DATA_DIR={data_dir}", launcher, subcmd],
+        90,
+    )
     _invalidate_env_cache(app)
     status, _, _ = await _build_status(app, active_probe=False)
     return web.json_response(
@@ -620,6 +626,44 @@ async def handle_gateway_up(request: web.Request) -> web.Response:
 
 async def handle_gateway_down(request: web.Request) -> web.Response:
     return await _handle_gateway_action(request, "gateway-down")
+
+
+async def handle_autostart_status(request: web.Request) -> web.Response:
+    data = await asyncio.to_thread(get_autostart_status)
+    return web.json_response({"ok": True, "autostart": data})
+
+
+async def handle_autostart_install(request: web.Request) -> web.Response:
+    app = request.app
+    try:
+        body = await request.json() if request.can_read_body else {}
+    except json.JSONDecodeError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    include_gateway = bool(body.get("include_gateway", True))
+    include_app = bool(body.get("include_app", True))
+    cfg = _get_cfg(app)
+    res = await asyncio.to_thread(
+        install_autostart,
+        cfg=cfg,
+        include_gateway=include_gateway,
+        include_app=include_app,
+        data_dir=app[_APP_CFG_PATH_KEY].parent,
+    )
+    return web.json_response(res)
+
+
+async def handle_autostart_uninstall(request: web.Request) -> web.Response:
+    try:
+        body = await request.json() if request.can_read_body else {}
+    except json.JSONDecodeError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    include_gateway = bool(body.get("include_gateway", True))
+    res = await asyncio.to_thread(uninstall_autostart, include_gateway=include_gateway)
+    return web.json_response(res)
 
 
 async def handle_benchmark_status(request: web.Request) -> web.Response:
@@ -755,7 +799,8 @@ async def handle_events(request: web.Request) -> web.StreamResponse:
 
 
 async def _ndp_watcher_loop(app: web.Application) -> None:
-    """Every 10s check NDP for newly observed Xbox GUA IPv6 addresses and sync to Mihomo."""
+    """Every 10s self-heal Xbox IPv4/IPv6 changes and Clash Verge rule drift."""
+    last_clash_resync = 0.0
     while True:
         await asyncio.sleep(10.0)
         try:
@@ -766,26 +811,53 @@ async def _ndp_watcher_loop(app: web.Application) -> None:
             detected_guas = set(updates.get("xbox_guas") or [])
             new_guas = detected_guas - old_guas
             new_ll6 = updates.get("xbox_ll6")
-            if not new_guas and (not new_ll6 or new_ll6 == cfg.xbox_ll6):
+            new_xbox_ip = updates.get("xbox_ip")
+            new_mac_ip = updates.get("mac_ip")
+
+            xbox_ip_changed = bool(new_xbox_ip and new_xbox_ip != cfg.xbox_ip)
+            mac_ip_changed = bool(new_mac_ip and new_mac_ip != cfg.mac_ip)
+            ll6_changed = bool(new_ll6 and new_ll6 != cfg.xbox_ll6)
+
+            updated_cfg = cfg
+            if new_guas or xbox_ip_changed or mac_ip_changed or ll6_changed:
+                updated_cfg = _merge_config_updates(cfg, updates)
+                _set_cfg(app, updated_cfg)
+                save_config(updated_cfg, app[_APP_CFG_PATH_KEY])
+                _mark_cfg_mtime(app)
+                _invalidate_env_cache(app)
+
+            client = _get_client(app)
+            clash_status, _, rules_data, _ = await asyncio.to_thread(
+                _collect_clash_snapshot, updated_cfg, client
+            )
+            if not clash_status["connected"]:
                 continue
 
-            updated_cfg = _merge_config_updates(cfg, updates)
-            _set_cfg(app, updated_cfg)
-            save_config(updated_cfg, app[_APP_CFG_PATH_KEY])
-            _mark_cfg_mtime(app)
+            needs_clash_sync = False
+            if (new_guas or xbox_ip_changed or mac_ip_changed) and (
+                clash_status["xbox_rules_installed"] or clash_status["script_persisted"]
+            ):
+                needs_clash_sync = True
+            elif clash_status["script_persisted"]:
+                # Detect Clash Verge restart / subscription reload or Xbox IP drift from live rules
+                if not clash_status["xbox_rules_installed"]:
+                    needs_clash_sync = True
+                elif rules_data is not None and updated_cfg.xbox_ip:
+                    live_rules = extract_xbox_rules(rules_data, updated_cfg)
+                    want_v4_cidr = f"{updated_cfg.xbox_ip}/32"
+                    if not any(want_v4_cidr in str(r.get("payload") or "") for r in live_rules):
+                        needs_clash_sync = True
 
-            if new_guas:
-                client = _get_client(app)
-                clash_status, _, _, _ = await asyncio.to_thread(
-                    _collect_clash_snapshot, updated_cfg, client
-                )
-                if clash_status["xbox_rules_installed"] or clash_status["script_persisted"]:
-                    async with app[_APP_APPLY_LOCK_KEY]:
-                        await asyncio.to_thread(apply_clash_integration, updated_cfg, client)
+            now = time.monotonic()
+            if needs_clash_sync and (now - last_clash_resync) >= 25.0:
+                last_clash_resync = now
+                async with app[_APP_APPLY_LOCK_KEY]:
+                    await asyncio.to_thread(apply_clash_integration, updated_cfg, client)
+                _invalidate_env_cache(app)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # pragma: no cover - background loop guard
-            logger.debug("NDP watcher error: %s", exc)
+            logger.debug("Gateway watcher error: %s", exc)
 
 
 async def handle_index(request: web.Request) -> web.StreamResponse:
@@ -856,6 +928,9 @@ def create_app(
     app.router.add_post("/api/benchmark/stop", handle_benchmark_stop)
     app.router.add_post("/api/gateway/up", handle_gateway_up)
     app.router.add_post("/api/gateway/down", handle_gateway_down)
+    app.router.add_get("/api/autostart/status", handle_autostart_status)
+    app.router.add_post("/api/autostart/install", handle_autostart_install)
+    app.router.add_post("/api/autostart/uninstall", handle_autostart_uninstall)
     app.router.add_get("/api/events", handle_events)
 
     app.router.add_get("/", handle_index)

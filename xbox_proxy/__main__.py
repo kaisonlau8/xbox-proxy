@@ -39,6 +39,13 @@ def _merge_updates(cfg: AppConfig, updates: dict) -> AppConfig:
 
 
 def _stop_server_daemon() -> int:
+    try:
+        from .launchd import stop_launchd_server_if_loaded
+
+        if stop_launchd_server_if_loaded():
+            print("Stopped launchd web console service.")
+    except Exception:
+        pass
     if not SERVER_PID_PATH.exists():
         print("Web console is not running (no PID file).")
         return 0
@@ -176,8 +183,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     print(f"xbox-proxy v{__version__} (mode={cfg.mode})")
     print(f"  Interface : {cfg.iface} ({cfg.mac_ip or 'unset'}) media={net.get('iface_media') or 'unknown'}")
     print(f"  Xbox      : {cfg.xbox_ip} mac={cfg.xbox_mac or 'unknown'} ll6={cfg.xbox_ll6 or 'unknown'} guas={len(cfg.xbox_guas)}")
-    print(f"  Forwarding: v4={net.get('ipv4_forwarding')} v4_redir={net.get('ipv4_redirect')} v6={net.get('ipv6_forwarding')} v6_redir={net.get('ipv6_redirect')} ula_alias={net.get('ula_alias_active')}")
-    print(f"  RA Daemon : running={ra_status['running']} pid={ra_status['pid']} packets={ra_status['packets_sent']}")
+    print(f"  Forwarding: v4={net.get('ipv4_forwarding')} v4_redir={net.get('ipv4_redirect')} v6={net.get('ipv6_forwarding')} v6_redir={net.get('ipv6_redirect')} ula_alias={net.get('ula_alias_active')} ula_route={net.get('ula_route_active')}")
+    print(f"  RA Daemon : running={ra_status['running']} pid={ra_status['pid']} packets={ra_status['packets_sent']} target={ra_status.get('target_ll6') or 'none'} reachable={ra_status.get('target_reachable')}" + (f" error={ra_status['error']}" if ra_status.get('error') else ""))
     print(f"  Mihomo    : connected={clash_status['connected']} version={clash_status['version']} tun={clash_status['tun_enabled']}({clash_status['tun_device']}) xbox_group={clash_status['xbox_group_exists']}({clash_status['xbox_group_now']}) rules={clash_status['xbox_rules_count']}")
     return 0
 
@@ -262,12 +269,50 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
 def _cmd_gateway_up(_args: argparse.Namespace) -> int:
     cfg = load_config(LOCAL_CONFIG_PATH)
-    return ra_daemon.cmd_up(cfg, daemonize=True)
+    return ra_daemon.cmd_up(cfg, daemonize=True, cfg_path=LOCAL_CONFIG_PATH)
 
 
 def _cmd_gateway_down(_args: argparse.Namespace) -> int:
     cfg = load_config(LOCAL_CONFIG_PATH)
     return ra_daemon.cmd_down(cfg)
+
+
+def _cmd_autostart(args: argparse.Namespace) -> int:
+    from .launchd import get_autostart_status, install_autostart, uninstall_autostart
+
+    action = args.autostart_action
+    if action == "status":
+        st = get_autostart_status()
+        if args.json:
+            print(json.dumps({"ok": True, "autostart": st}, indent=2, ensure_ascii=False))
+            return 0
+        srv = st["server"]
+        gw = st["gateway"]
+        app = st["app"]
+        print(f"xbox-proxy autostart & KeepAlive (data_dir={st['data_dir']})")
+        print(f"  Server  (LaunchAgent) : installed={srv['installed']} loaded={srv['loaded']} pid={srv['pid']}")
+        print(f"  Gateway (LaunchDaemon): installed={gw['installed']} loaded={gw['loaded']} pid={gw['pid']}")
+        print(f"  App     (Login Agent) : installed={app['installed']} loaded={app['loaded']} bundle={app['app_bundle_exists']}")
+        return 0
+
+    if action == "install":
+        cfg = load_config(LOCAL_CONFIG_PATH)
+        res = install_autostart(
+            cfg=cfg,
+            include_gateway=not args.no_gateway,
+            include_app=not args.no_app,
+            data_dir=DATA_DIR,
+            use_osascript=not args.no_gui,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    res = uninstall_autostart(
+        include_gateway=not args.keep_gateway,
+        use_osascript=not args.no_gui,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0 if res.get("ok") else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -312,6 +357,23 @@ def main(argv: list[str] | None = None) -> int:
 
     p_down = sub.add_parser("gateway-down", help="Withdraw RAs, stop daemon, and rollback macOS networking (requires root)")
     p_down.set_defaults(func=_cmd_gateway_down)
+
+    p_auto = sub.add_parser("autostart", help="Manage macOS launchd KeepAlive and boot/login auto-start")
+    auto_sub = p_auto.add_subparsers(dest="autostart_action", required=True)
+    p_auto_st = auto_sub.add_parser("status", help="Show launchd KeepAlive and auto-start status")
+    p_auto_st.add_argument("--json", action="store_true")
+    p_auto_st.set_defaults(func=_cmd_autostart)
+
+    p_auto_in = auto_sub.add_parser("install", help="Install LaunchAgent/LaunchDaemon KeepAlive & boot auto-start")
+    p_auto_in.add_argument("--no-gateway", action="store_true", help="Skip root LaunchDaemon for RA gateway")
+    p_auto_in.add_argument("--no-app", action="store_true", help="Skip macOS App login LaunchAgent")
+    p_auto_in.add_argument("--no-gui", action="store_true", help="Disable osascript elevation prompt")
+    p_auto_in.set_defaults(func=_cmd_autostart)
+
+    p_auto_un = auto_sub.add_parser("uninstall", help="Unload and remove launchd auto-start services")
+    p_auto_un.add_argument("--keep-gateway", action="store_true", help="Keep root LaunchDaemon installed")
+    p_auto_un.add_argument("--no-gui", action="store_true", help="Disable osascript elevation prompt")
+    p_auto_un.set_defaults(func=_cmd_autostart)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

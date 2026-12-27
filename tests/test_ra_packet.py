@@ -12,19 +12,29 @@ import pytest
 
 from xbox_proxy.config import BENCHMARK_STATE_PATH, VALID_MODES, AppConfig, is_redacted_mac, normalize_mac
 from xbox_proxy.detector import (
+    _check_ula_route_active,
     _parse_ifconfig,
     _parse_networksetup_mac,
     detect_environment,
     has_arp_entry_for_ip,
     is_pid_alive,
     parse_arp_for_ip,
+    parse_arp_for_mac,
     parse_ndp_for_mac,
 )
 from xbox_proxy import ra_daemon
 from xbox_proxy.ra_daemon import (
     HIGH_BDP_TCP_SYSCTLS,
+    _check_target_ndp_status,
+    _discover_xbox_ll6,
+    _ensure_forwarding_sysctls,
+    _ensure_ula_alias_and_route,
+    _parse_arp_for_mac,
+    _parse_tcpdump_src_ipv4,
+    _parse_tcpdump_src_ll6,
     _resolve_usable_mac,
     _setup_system_networking,
+    build_mldv2_query,
     build_pio,
     build_ra,
     build_rdnss,
@@ -281,27 +291,209 @@ def test_has_arp_entry_and_ra_daemon_ll6_fallback() -> None:
         return 0, "0\n", ""
 
     cfg = AppConfig(iface="en0", xbox_ip="192.168.1.103", xbox_mac="00:53:00:aa:bb:cc")
+    # Verified reachable target_ll6 + GUAs from root ra_daemon are trusted under MAC redaction
     with mock.patch("xbox_proxy.detector._run_cmd", side_effect=fake_run), mock.patch(
         "xbox_proxy.detector.get_ra_daemon_status",
-        return_value={"running": True, "target_ll6": "fe80::5678%en0"},
+        return_value={
+            "running": True,
+            "target_ll6": "fe80::5678%en0",
+            "target_reachable": True,
+            "xbox_guas": ["2001:db8::103"],
+            "error": None,
+        },
     ):
         res = detect_environment(cfg, active_probe=False)
 
     assert res["network"]["xbox_arp_present"] is True
     assert res["network"]["xbox_ndp_present"] is True
     assert res["config_updates"]["xbox_ll6"] == "fe80::5678"
+    assert res["config_updates"]["xbox_guas"] == ["2001:db8::103"]
     assert res["config_updates"]["mac_ether"] == "00:53:00:aa:bb:01"
     assert "xbox_mac" not in res["config_updates"]
 
-    # When ra_daemon is NOT running, fallback does not trigger
-    with mock.patch("xbox_proxy.detector._run_cmd", side_effect=fake_run), mock.patch(
-        "xbox_proxy.detector.get_ra_daemon_status",
-        return_value={"running": False, "target_ll6": "fe80::5678"},
+    # Unreachable or legacy unverified ra_state must NOT forge xbox_ndp_present=True
+    for bad_status in (
+        {"running": True, "target_ll6": "fe80::5678", "target_reachable": False, "error": "unreachable"},
+        {"running": True, "target_ll6": "fe80::5678"},
+        {"running": False, "target_ll6": "fe80::5678", "target_reachable": True},
     ):
-        res_stopped = detect_environment(cfg, active_probe=False)
-    assert res_stopped["network"]["xbox_arp_present"] is True
-    assert res_stopped["network"]["xbox_ndp_present"] is False
-    assert "xbox_ll6" not in res_stopped["config_updates"]
+        with mock.patch("xbox_proxy.detector._run_cmd", side_effect=fake_run), mock.patch(
+            "xbox_proxy.detector.get_ra_daemon_status",
+            return_value=bad_status,
+        ):
+            res_bad = detect_environment(cfg, active_probe=False)
+        assert res_bad["network"]["xbox_arp_present"] is True
+        assert res_bad["network"]["xbox_ndp_present"] is False
+        assert "xbox_ll6" not in res_bad["config_updates"]
+
+
+def test_ula_route_detection_and_self_heal() -> None:
+    with mock.patch(
+        "xbox_proxy.detector._run_cmd",
+        return_value=(0, "   route to: fd58:626f:7836::2\n  interface: utun4\n", ""),
+    ):
+        assert _check_ula_route_active("en0", "fd58:626f:7836::/64", "fd58:626f:7836::1") is False
+
+    with mock.patch(
+        "xbox_proxy.detector._run_cmd",
+        return_value=(0, "   route to: fd58:626f:7836::2\n  interface: en0\n", ""),
+    ):
+        assert _check_ula_route_active("en0", "fd58:626f:7836::/64", "fd58:626f:7836::1") is True
+
+    # Simulate broken ULA route (initially hitting utun4, alias bounce still utun4, then route add fixes to en0)
+    calls: list[list[str]] = []
+    route_fixed = {"ok": False}
+
+    def fake_run(argv: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+        calls.append(list(argv))
+        if argv[:2] == ["ifconfig", "en0"] and len(argv) == 2:
+            return 0, "\tinet6 fd58:626f:7836::1 prefixlen 64\n", ""
+        if argv[:4] == ["route", "-n", "get", "-inet6"]:
+            iface_out = "en0" if route_fixed["ok"] else "utun4"
+            return 0, f"  interface: {iface_out}\n", ""
+        if argv[:4] == ["route", "-n", "add", "-inet6"]:
+            route_fixed["ok"] = True
+            return 0, "", ""
+        return 0, "", ""
+
+    with mock.patch.object(ra_daemon, "_run_cmd", side_effect=fake_run):
+        assert _ensure_ula_alias_and_route("en0", "fd58:626f:7836::/64", "fd58:626f:7836::1") is True
+
+    assert ["ifconfig", "en0", "inet6", "fd58:626f:7836::1", "-alias"] in calls
+    assert ["ifconfig", "en0", "inet6", "fd58:626f:7836::1", "prefixlen", "64", "alias"] in calls
+    assert ["route", "-n", "add", "-inet6", "fd58:626f:7836::/64", "-interface", "en0", "-cloning"] in calls
+
+
+def test_ndp_reachability_and_discover_source_only() -> None:
+    ndp_sample = (
+        "Neighbor                         Linklayer Address  Netif Expire    St Flgs Prbs\n"
+        "fe80::1111%en0                   (incomplete)         en0 1s        I      2\n"
+        "fe80::2222%en0                   0:53:0:aa:bb:cc      en0 41s       R\n"
+        "2001:db8::103                    0:53:0:aa:bb:cc      en0 12m       S\n"
+        "fe80::9999%en1                   0:53:0:aa:bb:cc      en1 10s       R\n"
+    )
+    reachable, found_ll6, guas = _check_target_ndp_status(
+        ndp_sample, "en0", "fe80::1111", "00:53:00:aa:bb:cc"
+    )
+    assert reachable is False
+    assert found_ll6 == "fe80::2222"
+    assert guas == ["2001:db8::103"]
+
+    reachable2, found_ll6_2, _ = _check_target_ndp_status(
+        ndp_sample, "en0", "fe80::2222", "00:53:00:aa:bb:cc"
+    )
+    assert reachable2 is True
+    assert found_ll6_2 == "fe80::2222"
+
+    # tcpdump capture must only accept source fe80:: (never router destination fe80::)
+    def fake_td_dst_only(argv: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+        if argv[0] == "tcpdump":
+            return 0, "21:11:01.100 IP6 2001:db8::1 > fe80::1: ICMP6\n", ""
+        return 0, "", ""
+
+    with mock.patch.object(ra_daemon, "_run_cmd", side_effect=fake_td_dst_only):
+        assert _discover_xbox_ll6("en0", "00:53:00:aa:bb:cc") == ""
+
+    def fake_td_src_ll6(argv: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+        if argv[0] == "tcpdump":
+            return 0, "21:11:01.200 IP6 fe80::abcd:1234.546 > ff02::1:2.547: dhcp6 solicit\n", ""
+        return 0, "", ""
+
+    with mock.patch.object(ra_daemon, "_run_cmd", side_effect=fake_td_src_ll6), mock.patch(
+        "os.geteuid", return_value=501
+    ):
+        assert _discover_xbox_ll6("en0", "00:53:00:aa:bb:cc") == "fe80::abcd:1234"
+
+
+def test_mldv2_query_tcpdump_parsers_arp_mac_and_sysctl_heal() -> None:
+    pkt = build_mldv2_query(500)
+    assert len(pkt) == 28
+    m_type, code, csum, mrc, resv, mcast, qrv, qqic, nsrc = struct.unpack("!BBHHH16sBBH", pkt)
+    assert (m_type, code, csum, mrc, resv, qrv, qqic, nsrc) == (130, 0, 0, 500, 0, 2, 125, 0)
+    assert mcast == b"\x00" * 16
+
+    assert _parse_tcpdump_src_ll6("21:11:01.100 IP6 (hlim 1) fe80::cafe:1 > ff02::16: HBH ICMP6") == "fe80::cafe:1"
+    assert _parse_tcpdump_src_ll6("21:11:01.100 IP6 2001:db8::1 > fe80::1: ICMP6") == ""
+    assert _parse_tcpdump_src_ipv4("21:11:01.100 IP 192.168.1.108.53214 > 223.5.5.5.53: UDP") == "192.168.1.108"
+
+    arp_out = (
+        "? (192.168.1.1) at 00:53:00:00:00:01 on en0 ifscope [ethernet]\n"
+        "? (192.168.1.108) at 0:53:0:aa:bb:cc on en0 ifscope [ethernet]\n"
+        "? (192.168.1.109) at 0:53:0:aa:bb:cc on en1 ifscope [ethernet]\n"
+    )
+    assert parse_arp_for_mac(arp_out, "00:53:00:aa:bb:cc", iface="en0") == "192.168.1.108"
+    assert _parse_arp_for_mac(arp_out, "00:53:00:aa:bb:cc", iface="en0") == "192.168.1.108"
+
+    writes: list[list[str]] = []
+
+    def fake_sysctl(argv: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+        if argv[:2] == ["sysctl", "-n"]:
+            return 0, ("0\n" if argv[2] == "net.inet.ip.forwarding" else "1\n" if "redirect" in argv[2] else "1\n"), ""
+        if argv[:2] == ["sysctl", "-w"]:
+            writes.append(list(argv))
+        return 0, "", ""
+
+    with mock.patch.object(ra_daemon, "_run_cmd", side_effect=fake_sysctl):
+        _ensure_forwarding_sysctls()
+
+    assert len(writes) == 1
+    assert "net.inet.ip.forwarding=1" in writes[0]
+    assert "net.inet.ip.redirect=0" in writes[0]
+    assert "net.inet6.ip6.redirect=0" in writes[0]
+
+
+def test_ra_daemon_loop_auto_rediscovers_unreachable_target(tmp_path) -> None:
+    import json
+
+    cfg_path = tmp_path / "config.local.json"
+    state_path = tmp_path / "ra_state.json"
+    pid_path = tmp_path / "ra_daemon.pid"
+
+    cfg = AppConfig(
+        iface="en0",
+        mac_ether="00:53:00:aa:bb:01",
+        mac_ll6="fe80::1234",
+        xbox_mac="00:53:00:aa:bb:cc",
+        xbox_ll6="fe80::dead",
+        ula_prefix="fd58:626f:7836::/64",
+        ula_gw="fd58:626f:7836::1",
+    )
+    cfg_path.write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+
+    sent_targets: list[str] = []
+    ndp_calls = {"n": 0}
+
+    def fake_send(iface: str, src_ll6: str, target_ll6: str, pkt: bytes) -> None:
+        sent_targets.append(target_ll6)
+
+    def fake_run(argv: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+        if argv[:4] == ["route", "-n", "get", "-inet6"]:
+            return 0, "  interface: en0\n", ""
+        if argv[:2] == ["ndp", "-an"]:
+            ndp_calls["n"] += 1
+            if ndp_calls["n"] == 1:
+                # Old address is incomplete on first check after burst
+                return 0, "fe80::dead%en0 (incomplete) en0 1s I 3\n", ""
+            # After switching to fe80::beef, Xbox is reachable and then stop loop
+            ra_daemon._STOP_REQUESTED = True
+            return 0, "fe80::beef%en0 0:53:0:aa:bb:cc en0 30s R\n", ""
+        return 0, "", ""
+
+    with mock.patch.object(ra_daemon, "RA_STATE_PATH", state_path), mock.patch.object(
+        ra_daemon, "RA_PID_PATH", pid_path
+    ), mock.patch.object(ra_daemon, "_read_iface_mac_and_ll6", return_value=("00:53:00:aa:bb:01", "fe80::1234")), mock.patch.object(
+        ra_daemon, "_send_ra_packet", side_effect=fake_send
+    ), mock.patch.object(ra_daemon, "_run_cmd", side_effect=fake_run), mock.patch.object(
+        ra_daemon, "_discover_xbox_ll6", return_value="fe80::beef"
+    ), mock.patch.object(ra_daemon.time, "sleep", return_value=None):
+        rc = ra_daemon._run_daemon_loop(cfg, interval=1, prev_tcp_sysctls={}, cfg_path=cfg_path)
+
+    assert rc == 0
+    # First burst sent to fe80::dead, then rediscovered fe80::beef and sent new burst (+ withdraw on exit)
+    assert "fe80::dead" in sent_targets
+    assert "fe80::beef" in sent_targets
+    persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert persisted["xbox_ll6"] == "fe80::beef"
 
 
 def test_tcp_buffer_tuning_save_and_restore(tmp_path) -> None:

@@ -468,6 +468,9 @@ class MihomoClient:
     def reload_config_payload(self, yaml_str: str) -> None:
         self._request("PUT", "/configs?force=true", body={"payload": yaml_str}, timeout=10.0)
 
+    def flush_fakeip_cache(self) -> None:
+        self._request("POST", "/cache/fakeip/flush")
+
 
 def _xbox_source_cidrs(app_cfg: AppConfig) -> list[str]:
     cidrs: list[str] = []
@@ -675,11 +678,15 @@ def transform_mihomo_config(
     if getattr(app_cfg, "tcp_concurrent", True):
         cfg["tcp-concurrent"] = True
 
-    # DNS fake-ip-filter (deduplicated + Xbox NCSI/NTP/Teredo/STUN)
+    # DNS fake-ip-range6 (align with ULA RA RIO so Xbox chooses ULA source via RFC 6724)
+    # and fake-ip-filter (deduplicated + Xbox NCSI/NTP/Teredo/STUN)
     dns = cfg.get("dns")
     if not isinstance(dns, dict):
         dns = {}
         cfg["dns"] = dns
+    fake_ip6_net = _valid_ipv6_net(getattr(app_cfg, "fake_ip6_range", ""))
+    if fake_ip6_net is not None:
+        dns["fake-ip-range6"] = str(fake_ip6_net)
     existing_filter = [str(x) for x in (dns.get("fake-ip-filter") or []) if x]
     dns["fake-ip-filter"] = _dedupe([*existing_filter, *XBOX_FAKE_IP_FILTER])
 
@@ -709,7 +716,8 @@ def transform_mihomo_config(
     if hosts or "hosts" in cfg:
         cfg["hosts"] = hosts
 
-    # TUN dns-hijack (UDP + TCP port 53) and optional stack override
+    # TUN dns-hijack (UDP + TCP port 53), Endpoint-Independent NAT (Full-Cone for Xbox
+    # Teredo/QoS/MTU probes), safe MTU cap (<=1500), and optional stack override
     tun = cfg.get("tun")
     if not isinstance(tun, dict):
         tun = {}
@@ -719,6 +727,13 @@ def transform_mihomo_config(
     tun_stack = _normalize_tun_stack(getattr(app_cfg, "tun_stack", ""))
     if tun_stack:
         tun["stack"] = tun_stack
+    tun["endpoint-independent-nat"] = True
+    try:
+        cur_mtu = int(tun.get("mtu") or 0)
+    except (TypeError, ValueError):
+        cur_mtu = 0
+    if cur_mtu <= 0 or cur_mtu > 1500:
+        tun["mtu"] = 1500
     tun["processors-per-channel"] = 4
 
     # AnyTLS parallel stream unlock (disable outer TLS multiplexing across concurrent streams)
@@ -831,6 +846,8 @@ def inject_script_js(
         if _valid_ipv6_net(app_cfg.ula_prefix)
         else "fd58:626f:7836::/64"
     )
+    fake_ip6_net = _valid_ipv6_net(getattr(app_cfg, "fake_ip6_range", ""))
+    fake_ip6_range_str = str(fake_ip6_net) if fake_ip6_net is not None else ""
     v4_str = _valid_ipv4(app_cfg.xbox_ip)
     lan_cidr_str = app_cfg.lan_cidr()
     guas_json = json.dumps(
@@ -871,6 +888,7 @@ def inject_script_js(
   const preferredGroups = {preferred_json};
   const directSuffixes = {direct_suffixes_json};
   const ulaPrefix = {json.dumps(ula_str)};
+  const fakeIp6Range = {json.dumps(fake_ip6_range_str)};
   const xboxIp = {json.dumps(v4_str)};
   const lanCidr = {json.dumps(lan_cidr_str)};
   const xboxGuas = {guas_json};
@@ -946,6 +964,9 @@ def inject_script_js(
     }}
 
     cfg.dns = cfg.dns || {{}};
+    if (fakeIp6Range) {{
+      cfg.dns["fake-ip-range6"] = fakeIp6Range;
+    }}
     cfg.dns["fake-ip-filter"] = dedupe([...(cfg.dns["fake-ip-filter"] || []), ...xboxFakeIp]);
 
     if (cdnDohPolicy) {{
@@ -982,6 +1003,11 @@ def inject_script_js(
     cfg.tun["dns-hijack"] = dedupe([...(cfg.tun["dns-hijack"] || []), ...xboxHijack]);
     if (tunStack) {{
       cfg.tun["stack"] = tunStack;
+    }}
+    cfg.tun["endpoint-independent-nat"] = true;
+    const curMtu = Number(cfg.tun["mtu"] || 0);
+    if (!Number.isFinite(curMtu) || curMtu <= 0 || curMtu > 1500) {{
+      cfg.tun["mtu"] = 1500;
     }}
     cfg.tun["processors-per-channel"] = 4;
 
@@ -1215,6 +1241,13 @@ def _update_dns_config_yaml(dns_path: Path, app_cfg: AppConfig | None = None) ->
         dns_block = {}
         raw["dns"] = dns_block
     changed = False
+    if app_cfg is not None:
+        fake_ip6_net = _valid_ipv6_net(getattr(app_cfg, "fake_ip6_range", ""))
+        if fake_ip6_net is not None:
+            existing_range6 = _valid_ipv6_net(str(dns_block.get("fake-ip-range6") or ""))
+            if existing_range6 != fake_ip6_net:
+                dns_block["fake-ip-range6"] = str(fake_ip6_net)
+                changed = True
     existing_filter = [str(x) for x in (dns_block.get("fake-ip-filter") or []) if x]
     updated_filter = _dedupe([*existing_filter, *XBOX_FAKE_IP_FILTER])
     if updated_filter != existing_filter:
@@ -1391,16 +1424,28 @@ def apply_clash_integration(
 
     # 4) Transform clash-verge.yaml in-memory & hot-reload via Mihomo controller
     flushed_connections = 0
+    fakeip_cache_flushed = False
     cv_yaml_path = verge_dir / "clash-verge.yaml"
     if cv_yaml_path.exists():
         _backup_once(cv_yaml_path, "clash-verge.yaml.orig")
         meta["clash_verge_yaml_path"] = str(cv_yaml_path)
         try:
             raw_cfg = yaml.safe_load(cv_yaml_path.read_text(encoding="utf-8")) or {}
+            raw_dns = raw_cfg.get("dns") if isinstance(raw_cfg.get("dns"), dict) else {}
+            raw_range6 = _valid_ipv6_net(str(raw_dns.get("fake-ip-range6") or ""))
+            want_range6 = _valid_ipv6_net(getattr(app_cfg, "fake_ip6_range", ""))
             transformed = transform_mihomo_config(raw_cfg, app_cfg, delay_map=eff_delay_map)
             dumped = yaml.safe_dump(transformed, sort_keys=False, allow_unicode=True)
             mihomo.reload_config_payload(dumped)
             reloaded = True
+            if want_range6 is not None and raw_range6 != want_range6:
+                flush_fn = getattr(mihomo, "flush_fakeip_cache", None)
+                if callable(flush_fn):
+                    try:
+                        flush_fn()
+                        fakeip_cache_flushed = True
+                    except MihomoError as exc:
+                        warnings.append(f"Fake-IP cache flush skipped: {exc}")
             proxies_data = mihomo.get_proxies()
             xbox_info = (proxies_data.get("proxies") or {}).get(XBOX_GROUP_NAME)
             if isinstance(xbox_info, dict):
@@ -1434,6 +1479,7 @@ def apply_clash_integration(
         "profile_scripts_updated_count": updated_profile_scripts,
         "dns_config_updated": dns_config_updated,
         "reloaded": reloaded,
+        "fakeip_cache_flushed": fakeip_cache_flushed,
         "flushed_connections": flushed_connections,
         "xbox_rules_count": xbox_rules_count,
         "xbox_group_now": xbox_group_now,

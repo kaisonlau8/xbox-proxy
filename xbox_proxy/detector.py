@@ -181,6 +181,32 @@ def has_arp_entry_for_ip(arp_text: str, target_ip: str) -> bool:
     return False
 
 
+def parse_arp_for_mac(arp_text: str, target_mac: str, iface: str = "") -> str:
+    """Parse `arp -an` output and return IPv4 address for target_mac (preferring iface)."""
+    want = normalize_mac(target_mac)
+    if not want or is_redacted_mac(want) or not arp_text:
+        return ""
+    preferred = ""
+    fallback = ""
+    pattern = re.compile(
+        r"\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-fA-F:]{7,17})\s+on\s+(\S+)"
+    )
+    for line in arp_text.splitlines():
+        m = pattern.search(line)
+        if not m:
+            continue
+        ip_str, mac_raw, entry_if = m.group(1), m.group(2), m.group(3)
+        norm = normalize_mac(mac_raw)
+        if is_redacted_mac(norm) or norm != want:
+            continue
+        if iface and entry_if == iface:
+            preferred = ip_str
+            break
+        if not fallback:
+            fallback = ip_str
+    return preferred or fallback
+
+
 def parse_arp_for_ip(arp_text: str, target_ip: str) -> str:
     """Parse `arp -an` output and return normalized MAC for target_ip if present."""
     if not target_ip:
@@ -200,6 +226,42 @@ def parse_arp_for_ip(arp_text: str, target_ip: str) -> str:
     return ""
 
 
+def _check_ula_route_active(iface: str, ula_prefix: str, ula_gw: str) -> bool:
+    """Return True if kernel routes a host inside ula_prefix via iface (not utun)."""
+    if not iface:
+        return False
+    gw_clean = (ula_gw or "").split("%", 1)[0].strip().lower()
+    net: ipaddress.IPv6Network | None = None
+    if ula_prefix:
+        try:
+            net = ipaddress.IPv6Network(ula_prefix.strip(), strict=False)
+        except ValueError:
+            net = None
+    if net is None and gw_clean:
+        try:
+            net = ipaddress.IPv6Network(f"{gw_clean}/64", strict=False)
+        except ValueError:
+            return False
+    if net is None:
+        return False
+    try:
+        gw_addr = ipaddress.IPv6Address(gw_clean) if gw_clean else None
+    except ValueError:
+        gw_addr = None
+    offset = 2 if net.prefixlen <= 126 else 1
+    probe = net.network_address + offset
+    if gw_addr is not None and probe == gw_addr and net.prefixlen <= 125:
+        probe = net.network_address + offset + 1
+    rc, out, _ = _run_cmd(["route", "-n", "get", "-inet6", str(probe)], timeout=2.0)
+    if rc != 0:
+        return False
+    for line in out.splitlines():
+        m = re.match(r"^\s*interface:\s*(\S+)", line)
+        if m:
+            return m.group(1).strip() == iface
+    return False
+
+
 def parse_ndp_for_mac(ndp_text: str, target_mac: str) -> tuple[str, list[str]]:
     """Parse `ndp -an` output for target_mac -> (link_local_ip6, sorted_gua_list)."""
     want = normalize_mac(target_mac)
@@ -214,6 +276,8 @@ def parse_ndp_for_mac(ndp_text: str, target_mac: str) -> tuple[str, list[str]]:
             continue
         addr_raw, mac_raw = parts[0], parts[1]
         if mac_raw.lower() in ("(incomplete)", "linklayer"):
+            continue
+        if len(parts) >= 5 and parts[4].strip().upper() in ("I", "W", "N"):
             continue
         norm_mac = normalize_mac(mac_raw)
         if is_redacted_mac(norm_mac) or norm_mac != want:
@@ -276,21 +340,51 @@ def detect_environment(cfg: AppConfig, active_probe: bool = False) -> dict[str, 
     xbox_mac = parse_arp_for_ip(arp_out, cfg.xbox_ip)
     xbox_arp_present = bool(xbox_mac) or has_arp_entry_for_ip(arp_out, cfg.xbox_ip)
     effective_xbox_mac = xbox_mac or normalize_mac(cfg.xbox_mac)
+    detected_xbox_ip = parse_arp_for_mac(arp_out, effective_xbox_mac, iface=iface) if effective_xbox_mac else ""
+    if detected_xbox_ip:
+        xbox_arp_present = True
 
     _, ndp_out, _ = _run_cmd(["ndp", "-an"], timeout=2.0)
     xbox_ll6, xbox_guas = parse_ndp_for_mac(ndp_out, effective_xbox_mac)
     xbox_ndp_present = bool(xbox_ll6 or xbox_guas)
 
+    ra_status = get_ra_daemon_status()
+    if not detected_xbox_ip and ra_status.get("running"):
+        ra_xbox_ip = str(ra_status.get("xbox_ip") or "").strip()
+        if ra_xbox_ip:
+            try:
+                detected_xbox_ip = str(ipaddress.IPv4Address(ra_xbox_ip))
+            except ValueError:
+                pass
     if not xbox_ll6:
-        ra_status = get_ra_daemon_status()
         ra_target = (ra_status.get("target_ll6") or "").split("%", 1)[0].strip().lower()
-        if ra_status.get("running") and ra_target:
+        # Only trust root ra_daemon's target_ll6 when it has actively verified NDP reachability
+        if (
+            ra_status.get("running")
+            and ra_status.get("target_reachable") is True
+            and not ra_status.get("error")
+            and ra_target
+        ):
             try:
                 if ipaddress.IPv6Address(ra_target).is_link_local:
                     xbox_ll6 = ra_target
                     xbox_ndp_present = True
             except ValueError:
                 pass
+    if ra_status.get("running"):
+        global_net = ipaddress.IPv6Network("2000::/3")
+        for raw_gua in ra_status.get("xbox_guas") or []:
+            cand = str(raw_gua).split("%", 1)[0].split("/", 1)[0].strip().lower()
+            try:
+                ip_obj = ipaddress.IPv6Address(cand)
+            except ValueError:
+                continue
+            if ip_obj in global_net and str(ip_obj) not in xbox_guas:
+                xbox_guas.append(str(ip_obj))
+        if xbox_guas:
+            xbox_guas = sorted(xbox_guas)
+
+    ula_route_active = _check_ula_route_active(iface, cfg.ula_prefix, cfg.ula_gw) if if_info["ula_alias_active"] else False
 
     verge_dir, sock_path = _detect_clash_paths()
 
@@ -309,6 +403,8 @@ def detect_environment(cfg: AppConfig, active_probe: bool = False) -> dict[str, 
         updates["mac_ll6"] = if_info["mac_ll6"]
     if xbox_mac and not is_redacted_mac(xbox_mac):
         updates["xbox_mac"] = xbox_mac
+    if detected_xbox_ip:
+        updates["xbox_ip"] = detected_xbox_ip
     if xbox_ll6:
         updates["xbox_ll6"] = xbox_ll6
     if xbox_guas:
@@ -326,6 +422,7 @@ def detect_environment(cfg: AppConfig, active_probe: bool = False) -> dict[str, 
         "ipv6_forwarding": _read_sysctl_bool("net.inet6.ip6.forwarding"),
         "ipv6_redirect": _read_sysctl_bool("net.inet6.ip6.redirect"),
         "ula_alias_active": if_info["ula_alias_active"],
+        "ula_route_active": ula_route_active,
         "xbox_arp_present": xbox_arp_present,
         "xbox_ndp_present": xbox_ndp_present,
     }
@@ -370,7 +467,11 @@ def get_ra_daemon_status() -> dict[str, Any]:
         "pid": pid,
         "packets_sent": int(state.get("packets_sent", 0) or 0),
         "last_sent_at": state.get("last_sent_at") or None,
+        "xbox_ip": state.get("xbox_ip") or None,
         "target_ll6": state.get("target_ll6") or None,
+        "target_reachable": state.get("target_reachable") if isinstance(state.get("target_reachable"), bool) else None,
+        "xbox_guas": list(state.get("xbox_guas") or []),
+        "ula_route_active": state.get("ula_route_active") if isinstance(state.get("ula_route_active"), bool) else None,
         "prefixes": list(state.get("prefixes") or []),
         "error": state.get("error") or None,
     }

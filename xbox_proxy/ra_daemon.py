@@ -227,39 +227,430 @@ def _read_iface_mac_and_ll6(iface: str) -> tuple[str, str]:
     return mac, ll6
 
 
-def _discover_xbox_ll6(iface: str, xbox_mac: str) -> str:
+def _parse_ndp_entries(ndp_text: str, iface: str = "") -> list[dict[str, str]]:
+    """Parse `ndp -an` lines into structured neighbor dicts, optionally scoped to iface."""
+    entries: list[dict[str, str]] = []
+    for line in (ndp_text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        addr_raw, mac_raw, entry_if = parts[0], parts[1], parts[2]
+        if addr_raw.lower() == "neighbor" or mac_raw.lower() == "linklayer":
+            continue
+        zone_if = addr_raw.split("%", 1)[1].strip() if "%" in addr_raw else ""
+        if iface and entry_if != iface and zone_if != iface:
+            continue
+        addr = _strip_zone(addr_raw).lower()
+        try:
+            addr = str(ipaddress.IPv6Address(addr))
+        except ValueError:
+            continue
+        state = parts[4].strip().upper() if len(parts) >= 5 else ""
+        mac = "" if mac_raw.lower() == "(incomplete)" else normalize_mac(mac_raw)
+        entries.append(
+            {
+                "addr": addr,
+                "mac_raw": mac_raw,
+                "mac": mac,
+                "iface": entry_if,
+                "state": state,
+            }
+        )
+    return entries
+
+
+def _check_target_ndp_status(
+    ndp_text: str,
+    iface: str,
+    target_ll6: str,
+    xbox_mac: str,
+) -> tuple[bool, str, list[str]]:
+    """Return (target_reachable, discovered_ll6_for_mac, sorted_guas_for_mac)."""
+    want_mac = normalize_mac(xbox_mac)
+    has_want_mac = bool(want_mac and not is_redacted_mac(want_mac))
+    want_target = _strip_zone(target_ll6).lower()
+    if want_target:
+        try:
+            want_target = str(ipaddress.IPv6Address(want_target))
+        except ValueError:
+            pass
+    global_net = ipaddress.IPv6Network("2000::/3")
+    target_reachable = False
+    ll6_candidates: list[tuple[int, str]] = []
+    guas: list[str] = []
+
+    for entry in _parse_ndp_entries(ndp_text, iface=iface):
+        mac = entry["mac"]
+        state = entry["state"]
+        if not mac or is_redacted_mac(mac) or state in ("I", "W", "N"):
+            continue
+        addr = entry["addr"]
+        if want_target and addr == want_target:
+            if not has_want_mac or mac == want_mac:
+                target_reachable = True
+        if has_want_mac and mac == want_mac:
+            ip_obj = ipaddress.IPv6Address(addr)
+            if ip_obj.is_link_local:
+                prio = 0 if state == "R" else (1 if state in ("S", "D", "P", "") else 2)
+                tie = 0 if addr == want_target else 1
+                ll6_candidates.append((prio * 10 + tie, addr))
+            elif ip_obj in global_net and addr not in guas:
+                guas.append(addr)
+
+    ll6_candidates.sort(key=lambda item: (item[0], item[1]))
+    discovered_ll6 = ll6_candidates[0][1] if ll6_candidates else ""
+    return target_reachable, discovered_ll6, sorted(guas)
+
+
+def build_mldv2_query(max_resp_ms: int = 500) -> bytes:
+    """Build RFC 3810 MLDv2 General Query ICMPv6 message (Type 130, 28 bytes)."""
+    mrc = max(1, min(32767, int(max_resp_ms)))
+    return struct.pack("!BBHHH16sBBH", 130, 0, 0, mrc, 0, b"\x00" * 16, 0x02, 125, 0)
+
+
+def _send_mldv2_query(iface: str, src_ll6: str) -> bool:
+    """Send RFC 3810 MLDv2 General Query to ff02::1%iface with Router Alert option.
+
+    Prompts LAN IPv6 hosts (including Xbox, which ignores multicast ping6 echo) to
+    respond with an MLDv2 Report sourced from their link-local fe80:: address without
+    modifying routing or configuration on any LAN device.
+    """
+    if not iface or not src_ll6:
+        return False
+    try:
+        if_idx = socket.if_nametoindex(iface)
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6)
+        try:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 1)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, struct.pack("I", if_idx))
+            hopopts_opt = getattr(socket, "IPV6_HOPOPTS", 49 if sys.platform == "darwin" else None)
+            if hopopts_opt is not None:
+                # RFC 2711 / RFC 3542 Hop-by-Hop Router Alert (MLD=0x0000), padded to 8 bytes
+                try:
+                    sock.setsockopt(
+                        socket.IPPROTO_IPV6,
+                        hopopts_opt,
+                        bytes([0, 0, 5, 2, 0, 0, 1, 0]),
+                    )
+                except OSError:
+                    pass
+            sock.bind((_strip_zone(src_ll6), 0, 0, if_idx))
+            sock.sendto(build_mldv2_query(500), ("ff02::1", 0, 0, if_idx))
+            return True
+        finally:
+            sock.close()
+    except OSError:
+        return False
+
+
+def _parse_tcpdump_src_ll6(td_out: str) -> str:
+    """Extract IPv6 link-local source address from tcpdump -n output."""
+    if not td_out:
+        return ""
+    m = re.search(
+        r"\bIP6\s+(?:\([^)]*\)\s+)?(fe80:[0-9a-fA-F:]+)(?:\.\d+)?\s+>",
+        td_out,
+        re.IGNORECASE,
+    )
+    if not m:
+        return ""
+    try:
+        ip_obj = ipaddress.IPv6Address(m.group(1))
+        return str(ip_obj) if ip_obj.is_link_local else ""
+    except ValueError:
+        return ""
+
+
+def _parse_tcpdump_src_ipv4(td_out: str) -> str:
+    """Extract IPv4 source address from tcpdump -n output."""
+    if not td_out:
+        return ""
+    m = re.search(
+        r"\bIP\s+(?:\([^)]*\)\s+)?(\d+\.\d+\.\d+\.\d+)(?:\.\d+)?\s+>",
+        td_out,
+    )
+    if not m:
+        return ""
+    try:
+        ip_obj = ipaddress.IPv4Address(m.group(1))
+        return str(ip_obj) if not ip_obj.is_unspecified else ""
+    except ValueError:
+        return ""
+
+
+def _parse_arp_for_mac(arp_text: str, target_mac: str, iface: str = "") -> str:
+    """Parse `arp -an` output and return IPv4 address for target_mac (preferring iface)."""
+    want = normalize_mac(target_mac)
+    if not want or is_redacted_mac(want) or not arp_text:
+        return ""
+    preferred = ""
+    fallback = ""
+    pattern = re.compile(
+        r"\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-fA-F:]{7,17})\s+on\s+(\S+)"
+    )
+    for line in arp_text.splitlines():
+        m = pattern.search(line)
+        if not m:
+            continue
+        ip_str, mac_raw, entry_if = m.group(1), m.group(2), m.group(3)
+        norm = normalize_mac(mac_raw)
+        if is_redacted_mac(norm) or norm != want:
+            continue
+        if iface and entry_if == iface:
+            preferred = ip_str
+            break
+        if not fallback:
+            fallback = ip_str
+    return preferred or fallback
+
+
+def _discover_xbox_ipv4(iface: str, xbox_mac: str, current_ip: str = "") -> str:
+    """Verify or rediscover Xbox IPv4 address by MAC via ARP cache / passive capture."""
+    want = normalize_mac(xbox_mac)
+    if not want or is_redacted_mac(want):
+        return current_ip
+
+    _, arp_out, _ = _run_cmd(["arp", "-an"], timeout=2.5)
+    found = _parse_arp_for_mac(arp_out, want, iface=iface)
+    if found:
+        return found
+
+    if current_ip:
+        _run_cmd(["ping", "-c", "1", "-W", "400", current_ip], timeout=1.5)
+        _, arp_out, _ = _run_cmd(["arp", "-an"], timeout=2.5)
+        found = _parse_arp_for_mac(arp_out, want, iface=iface)
+        if found:
+            return found
+
+    # Passive 2s capture for any IPv4 packet sourced from Xbox MAC (catches DHCP IP changes)
+    rc, td_out, _ = _run_cmd(
+        ["tcpdump", "-c", "1", "-l", "-i", iface, "-n", f"ether src {want} and ip"],
+        timeout=2.5,
+    )
+    if rc == 0 and td_out:
+        captured = _parse_tcpdump_src_ipv4(td_out)
+        if captured:
+            return captured
+    return ""
+
+
+def _discover_xbox_ll6(
+    iface: str,
+    xbox_mac: str,
+    hint_ll6: str = "",
+    src_ll6: str = "",
+) -> str:
     want = normalize_mac(xbox_mac)
     if not want or is_redacted_mac(want):
         return ""
 
-    # 1) Wake NDP cache with link-local multicast ping
-    _run_cmd(["ping6", "-c", "2", "-i", "0.2", f"ff02::1%{iface}"], timeout=2.5)
+    # 0) Check current NDP table first (instant when Xbox is already present)
     _, ndp_out, _ = _run_cmd(["ndp", "-an"], timeout=2.5)
-    for line in ndp_out.splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        addr_raw, mac_raw = parts[0], parts[1]
-        if mac_raw.lower() in ("(incomplete)", "linklayer"):
-            continue
-        norm_mac = normalize_mac(mac_raw)
-        if is_redacted_mac(norm_mac):
-            continue
-        if norm_mac == want:
-            addr = _strip_zone(addr_raw).lower()
-            if addr.startswith("fe80:"):
-                return addr
+    _, found_ll6, _ = _check_target_ndp_status(ndp_out, iface, hint_ll6, want)
+    if found_ll6:
+        return found_ll6
 
-    # 2) Bounded 5s tcpdump capture for any IPv6 frame from Xbox MAC
-    rc, td_out, _ = _run_cmd(
-        ["tcpdump", "-c", "1", "-l", "-i", iface, "-n", f"ether src {want} and ip6"],
-        timeout=5.5,
-    )
-    if rc == 0 and td_out:
-        m = re.search(r"(fe80::[0-9a-fA-F:]+)", td_out, re.IGNORECASE)
-        if m:
-            return m.group(1).lower()
+    # 1) Start tcpdump BEFORE firing active probes (MLDv2 General Query + ping6) so we never
+    # miss fast link-local replies (Xbox drops multicast ping6 echo, but answers MLDv2 queries!)
+    td_argv = [
+        "tcpdump",
+        "-c",
+        "1",
+        "-l",
+        "-i",
+        iface,
+        "-n",
+        f"ether src {want} and ip6 and src net fe80::/10",
+    ]
+    td_out = ""
+    if os.geteuid() == 0:
+        proc: subprocess.Popen[str] | None = None
+        try:
+            proc = subprocess.Popen(
+                td_argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(0.15)
+            if src_ll6:
+                _send_mldv2_query(iface, src_ll6)
+            _run_cmd(["ping6", "-c", "2", "-i", "0.2", f"ff02::1%{iface}"], timeout=2.0)
+            clean_hint = _strip_zone(hint_ll6)
+            if clean_hint:
+                _run_cmd(["ping6", "-c", "1", "-W", "500", f"{clean_hint}%{iface}"], timeout=1.2)
+            td_out, _ = proc.communicate(timeout=4.0)
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                proc.terminate()
+                try:
+                    td_out, _ = proc.communicate(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+        except OSError:
+            pass
+    else:
+        _run_cmd(["ping6", "-c", "2", "-i", "0.2", f"ff02::1%{iface}"], timeout=2.5)
+        clean_hint = _strip_zone(hint_ll6)
+        if clean_hint:
+            _run_cmd(["ping6", "-c", "1", "-W", "500", f"{clean_hint}%{iface}"], timeout=1.5)
+        rc, out, _ = _run_cmd(td_argv, timeout=5.5)
+        if rc == 0:
+            td_out = out
+
+    captured = _parse_tcpdump_src_ll6(td_out)
+    if captured:
+        return captured
+
+    # 2) Re-check NDP table in case probes populated neighbor cache
+    _, ndp_out, _ = _run_cmd(["ndp", "-an"], timeout=2.5)
+    _, found_ll6, _ = _check_target_ndp_status(ndp_out, iface, hint_ll6, want)
+    if found_ll6:
+        return found_ll6
     return ""
+
+
+def _ula_network_and_probe(ula_prefix: str, ula_gw: str) -> tuple[ipaddress.IPv6Network | None, str]:
+    """Return (IPv6Network, probe_host_ip) where probe_host_ip != ula_gw."""
+    gw_clean = _strip_zone(ula_gw).lower()
+    net: ipaddress.IPv6Network | None = None
+    if ula_prefix:
+        try:
+            net = ipaddress.IPv6Network(ula_prefix.strip(), strict=False)
+        except ValueError:
+            net = None
+    if net is None and gw_clean:
+        try:
+            net = ipaddress.IPv6Network(f"{gw_clean}/64", strict=False)
+        except ValueError:
+            return None, ""
+    if net is None:
+        return None, ""
+    try:
+        gw_addr = ipaddress.IPv6Address(gw_clean) if gw_clean else None
+    except ValueError:
+        gw_addr = None
+    offset = 2 if net.prefixlen <= 126 else 1
+    probe = net.network_address + offset
+    if gw_addr is not None and probe == gw_addr and net.prefixlen <= 125:
+        probe = net.network_address + offset + 1
+    return net, str(probe)
+
+
+def _is_ula_route_on_iface(iface: str, ula_prefix: str, ula_gw: str) -> bool:
+    """Verify kernel routes a host inside ula_prefix directly out of iface (not utun)."""
+    if not iface:
+        return False
+    _, probe_ip = _ula_network_and_probe(ula_prefix, ula_gw)
+    if not probe_ip:
+        return False
+    rc, out, _ = _run_cmd(["route", "-n", "get", "-inet6", probe_ip], timeout=3.0)
+    if rc != 0:
+        return False
+    for line in out.splitlines():
+        m = re.match(r"^\s*interface:\s*(\S+)", line)
+        if m:
+            return m.group(1).strip() == iface
+    return False
+
+
+def _iface_has_inet6(iface: str, addr: str) -> bool:
+    target = _strip_zone(addr).lower()
+    if not iface or not target:
+        return False
+    rc, out, _ = _run_cmd(["ifconfig", iface], timeout=3.0)
+    if rc != 0:
+        return False
+    for line in out.splitlines():
+        m = re.match(r"^\s*inet6\s+([^\s%]+)", line)
+        if m and m.group(1).strip().lower() == target:
+            return True
+    return False
+
+
+def _ensure_ula_alias_and_route(iface: str, ula_prefix: str, ula_gw: str) -> bool:
+    """Ensure ula_gw alias exists on iface AND ula_prefix routes directly via iface."""
+    gw = _strip_zone(ula_gw)
+    if not iface or not gw:
+        return False
+    net, _ = _ula_network_and_probe(ula_prefix, gw)
+    plen = str(net.prefixlen if net is not None else 64)
+
+    if _iface_has_inet6(iface, gw) and _is_ula_route_on_iface(iface, ula_prefix, gw):
+        return True
+
+    # Bounce alias cleanly so macOS rebuilds the LSO prefix & UC cloning route
+    _run_cmd(["ifconfig", iface, "inet6", gw, "-alias"], timeout=5.0)
+    _run_cmd(["ifconfig", iface, "inet6", gw, "prefixlen", plen, "alias"], timeout=5.0)
+    if _is_ula_route_on_iface(iface, ula_prefix, gw):
+        return True
+
+    # Fallback: explicitly install cloning on-link route to beat utun 8000::/1
+    if net is not None:
+        rc, _, _ = _run_cmd(
+            ["route", "-n", "add", "-inet6", str(net), "-interface", iface, "-cloning"],
+            timeout=5.0,
+        )
+        if rc != 0:
+            _run_cmd(
+                ["route", "-n", "change", "-inet6", str(net), "-interface", iface, "-cloning"],
+                timeout=5.0,
+            )
+    return _is_ula_route_on_iface(iface, ula_prefix, gw)
+
+
+def _persist_config_fields(cfg_path: Path | None, updates: dict[str, Any]) -> None:
+    """Persist discovered fields (e.g. xbox_ll6 / xbox_ip) to config.local.json preserving owner."""
+    if not cfg_path or not updates or not cfg_path.exists():
+        return
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        changed = False
+        for key, val in updates.items():
+            if val is None or val == "":
+                continue
+            cur = raw.get(key)
+            if cur != val:
+                raw[key] = val
+                changed = True
+        if not changed:
+            return
+        st = cfg_path.stat()
+        atomic_write_text(cfg_path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n", mode=0o644)
+        if os.geteuid() == 0:
+            try:
+                os.chown(cfg_path, st.st_uid, st.st_gid)
+            except OSError:
+                pass
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
+def _persist_xbox_ll6(cfg_path: Path | None, new_ll6: str) -> None:
+    """Persist a newly discovered Xbox fe80:: back to config.local.json preserving owner."""
+    clean = _strip_zone(new_ll6).lower()
+    if clean:
+        _persist_config_fields(cfg_path, {"xbox_ll6": clean})
+
+
+def _ensure_forwarding_sysctls() -> None:
+    """Verify IPv4/IPv6 forwarding & redirect sysctls (self-heal after macOS sleep/wake)."""
+    desired = (
+        ("net.inet.ip.forwarding", "1"),
+        ("net.inet.ip.redirect", "0"),
+        ("net.inet6.ip6.forwarding", "1"),
+        ("net.inet6.ip6.redirect", "0"),
+    )
+    to_fix: list[str] = []
+    for key, want in desired:
+        rc, out, _ = _run_cmd(["sysctl", "-n", key], timeout=2.0)
+        if rc == 0 and out.strip() != want:
+            to_fix.append(f"{key}={want}")
+    if to_fix:
+        _run_cmd(["sysctl", "-w", *to_fix], timeout=5.0)
 
 
 def _install_pf_nat(iface: str, xbox_ip: str) -> None:
@@ -390,19 +781,20 @@ def _setup_system_networking(cfg: AppConfig) -> dict[str, int]:
         sysctl_args.append(f"{key}={val}")
     _run_cmd(sysctl_args, timeout=5.0)
     if cfg.iface and cfg.ula_gw:
-        _run_cmd(
-            ["ifconfig", cfg.iface, "inet6", _strip_zone(cfg.ula_gw), "prefixlen", "64", "alias"],
-            timeout=5.0,
-        )
+        _ensure_ula_alias_and_route(cfg.iface, cfg.ula_prefix, cfg.ula_gw)
     if cfg.enable_pf_nat and cfg.iface and cfg.xbox_ip:
         _install_pf_nat(cfg.iface, cfg.xbox_ip)
     return prev_tcp
+
+
+_UNREACHABLE_REDISCOVER_THRESHOLD = 2
 
 
 def _run_daemon_loop(
     cfg: AppConfig,
     interval: int = 30,
     prev_tcp_sysctls: dict[str, int] | None = None,
+    cfg_path: Path | None = LOCAL_CONFIG_PATH,
 ) -> int:
     global _STOP_REQUESTED
     _STOP_REQUESTED = False
@@ -424,6 +816,12 @@ def _run_daemon_loop(
     atomic_write_text(RA_PID_PATH, f"{os.getpid()}\n", mode=0o644)
 
     target_ll6 = _strip_zone(cfg.xbox_ll6)
+    last_known_ll6 = target_ll6
+    active_xbox_ip = (cfg.xbox_ip or "").strip()
+    target_reachable = False
+    xbox_guas: list[str] = []
+    ula_route_active = _is_ula_route_on_iface(iface, cfg.ula_prefix, cfg.ula_gw) if (iface and cfg.ula_gw) else True
+    unreachable_streak = 0
     packets_sent = 0
     last_sent_at: str | None = None
     last_err: str | None = None
@@ -436,7 +834,11 @@ def _run_daemon_loop(
                 "pid": os.getpid(),
                 "iface": iface,
                 "src_ll6": src_ll6,
+                "xbox_ip": active_xbox_ip or None,
                 "target_ll6": target_ll6 or None,
+                "target_reachable": target_reachable,
+                "xbox_guas": xbox_guas,
+                "ula_route_active": ula_route_active,
                 "prefixes": pio + rio,
                 "dns_ips": dns_ips,
                 "packets_sent": packets_sent,
@@ -450,11 +852,15 @@ def _run_daemon_loop(
 
     try:
         while not _STOP_REQUESTED:
+            # Self-heal kernel forwarding/redirect sysctls (e.g. after sleep/wake)
+            _ensure_forwarding_sysctls()
+
+            # Refresh local interface MAC / link-local if missing or changed
+            det_mac, det_ll6 = _read_iface_mac_and_ll6(iface)
+            if det_ll6:
+                src_ll6 = _strip_zone(det_ll6)
             if not mac_ether or is_redacted_mac(mac_ether):
-                det_mac, det_ll6 = _read_iface_mac_and_ll6(iface)
                 mac_ether = _resolve_usable_mac(cfg.mac_ether, det_mac)
-                if not src_ll6 and det_ll6:
-                    src_ll6 = _strip_zone(det_ll6)
                 if not mac_ether or is_redacted_mac(mac_ether):
                     last_err = (
                         f"Refusing to send ICMPv6 RA: interface {iface} MAC is missing or "
@@ -467,20 +873,48 @@ def _run_daemon_loop(
                         time.sleep(0.5)
                     continue
 
+            # Track Xbox IPv4 changes (DHCP lease change) via MAC and refresh pf NAT rule
+            if cfg.xbox_mac and not is_redacted_mac(cfg.xbox_mac):
+                _, arp_out, _ = _run_cmd(["arp", "-an"], timeout=2.0)
+                live_ip = _parse_arp_for_mac(arp_out, cfg.xbox_mac, iface=iface)
+                if not live_ip and not target_reachable:
+                    live_ip = _discover_xbox_ipv4(iface, cfg.xbox_mac, current_ip=active_xbox_ip)
+                if live_ip and live_ip != active_xbox_ip:
+                    active_xbox_ip = live_ip
+                    if cfg.enable_pf_nat and iface:
+                        try:
+                            _install_pf_nat(iface, active_xbox_ip)
+                        except Exception:
+                            pass
+                    _persist_config_fields(cfg_path, {"xbox_ip": active_xbox_ip})
+
+            if iface and cfg.ula_gw:
+                ula_route_active = _is_ula_route_on_iface(iface, cfg.ula_prefix, cfg.ula_gw)
+                if not ula_route_active:
+                    ula_route_active = _ensure_ula_alias_and_route(iface, cfg.ula_prefix, cfg.ula_gw)
+
             if not target_ll6:
-                target_ll6 = _discover_xbox_ll6(iface, cfg.xbox_mac)
+                target_ll6 = _discover_xbox_ll6(
+                    iface, cfg.xbox_mac, hint_ll6=last_known_ll6, src_ll6=src_ll6
+                )
                 if not target_ll6:
-                    last_err = "Waiting for Xbox IPv6 link-local (fe80::) via NDP/tcpdump."
+                    target_reachable = False
+                    last_err = "Waiting for Xbox IPv6 link-local (fe80::) via MLDv2/NDP/tcpdump."
                     _flush_state(last_err)
                     for _ in range(10):
                         if _STOP_REQUESTED:
                             break
                         time.sleep(0.5)
                     continue
+                last_known_ll6 = target_ll6
+                did_burst = False
+                unreachable_streak = 0
+                _persist_xbox_ll6(cfg_path, target_ll6)
 
+            burst = 3 if not did_burst else 1
+            send_ok = False
             try:
                 pkt = build_ra(mac_ether, pio, rio, dns_ips, lifetime=1800, prf=1)
-                burst = 3 if not did_burst else 1
                 for i in range(burst):
                     if _STOP_REQUESTED:
                         break
@@ -488,13 +922,83 @@ def _run_daemon_loop(
                     packets_sent += 1
                     last_sent_at = _utc_now_iso()
                     last_err = None
+                    send_ok = True
                     _flush_state(None)
                     if burst > 1 and i < burst - 1:
                         time.sleep(1.0)
                 did_burst = True
             except Exception as exc:  # pragma: no cover - runtime socket guard
                 last_err = str(exc)
+                target_reachable = False
                 _flush_state(last_err)
+
+            if send_ok and not _STOP_REQUESTED:
+                time.sleep(0.5 if burst > 1 else 1.0)
+                _, ndp_out, _ = _run_cmd(["ndp", "-an"], timeout=2.5)
+                reachable, mac_ll6, found_guas = _check_target_ndp_status(
+                    ndp_out, iface, target_ll6, cfg.xbox_mac
+                )
+                if found_guas:
+                    xbox_guas = found_guas
+                if reachable:
+                    target_reachable = True
+                    unreachable_streak = 0
+                    last_err = None
+                    _persist_xbox_ll6(cfg_path, target_ll6)
+                    _flush_state(None)
+                elif mac_ll6 and mac_ll6 != target_ll6:
+                    target_ll6 = mac_ll6
+                    last_known_ll6 = mac_ll6
+                    target_reachable = True
+                    unreachable_streak = 0
+                    did_burst = False
+                    last_err = None
+                    _persist_xbox_ll6(cfg_path, target_ll6)
+                    _flush_state(None)
+                    continue
+                else:
+                    target_reachable = False
+                    unreachable_streak = (
+                        _UNREACHABLE_REDISCOVER_THRESHOLD
+                        if burst > 1
+                        else unreachable_streak + 1
+                    )
+                    if cfg.xbox_mac and not is_redacted_mac(cfg.xbox_mac):
+                        if unreachable_streak >= _UNREACHABLE_REDISCOVER_THRESHOLD:
+                            rediscovered = _discover_xbox_ll6(
+                                iface, cfg.xbox_mac, hint_ll6=last_known_ll6, src_ll6=src_ll6
+                            )
+                            if rediscovered:
+                                changed = rediscovered != target_ll6
+                                target_ll6 = rediscovered
+                                last_known_ll6 = rediscovered
+                                target_reachable = True
+                                unreachable_streak = 0
+                                last_err = None
+                                _persist_xbox_ll6(cfg_path, target_ll6)
+                                if changed:
+                                    did_burst = False
+                                    _flush_state(None)
+                                    continue
+                                _flush_state(None)
+                            else:
+                                last_known_ll6 = target_ll6
+                                target_ll6 = ""
+                                did_burst = False
+                                last_err = (
+                                    f"Xbox link-local {last_known_ll6} unreachable in NDP; "
+                                    f"re-discovering via MAC {cfg.xbox_mac}."
+                                )
+                                _flush_state(last_err)
+                        else:
+                            last_err = (
+                                f"Xbox link-local {target_ll6} unreachable in NDP "
+                                f"({unreachable_streak}/{_UNREACHABLE_REDISCOVER_THRESHOLD})."
+                            )
+                            _flush_state(last_err)
+                    else:
+                        last_err = f"Xbox link-local {target_ll6} unreachable in NDP."
+                        _flush_state(last_err)
 
             for _ in range(max(1, interval * 2)):
                 if _STOP_REQUESTED:
@@ -515,7 +1019,11 @@ def _run_daemon_loop(
                 "pid": None,
                 "iface": iface,
                 "src_ll6": src_ll6,
+                "xbox_ip": active_xbox_ip or None,
                 "target_ll6": target_ll6 or None,
+                "target_reachable": False,
+                "xbox_guas": [],
+                "ula_route_active": False,
                 "prefixes": pio + rio,
                 "dns_ips": dns_ips,
                 "packets_sent": packets_sent,
@@ -528,12 +1036,26 @@ def _run_daemon_loop(
     return 0
 
 
-def cmd_up(cfg: AppConfig, daemonize: bool = False, interval: int = 30) -> int:
+def cmd_up(
+    cfg: AppConfig,
+    daemonize: bool = False,
+    interval: int = 30,
+    cfg_path: Path | None = LOCAL_CONFIG_PATH,
+) -> int:
     if os.geteuid() != 0:
         print("Error: gateway-up / ra_daemon up requires root (run with sudo).", file=sys.stderr)
         return 1
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if daemonize:
+        try:
+            from xbox_proxy.launchd import start_launchd_gateway_if_installed
+
+            if start_launchd_gateway_if_installed():
+                return 0
+        except Exception:
+            pass
+
     _stop_existing_daemon()
     prev_tcp = _setup_system_networking(cfg)
 
@@ -552,13 +1074,21 @@ def cmd_up(cfg: AppConfig, daemonize: bool = False, interval: int = 30) -> int:
         os.close(devnull)
         os.close(log_fd)
 
-    return _run_daemon_loop(cfg, interval=interval, prev_tcp_sysctls=prev_tcp)
+    return _run_daemon_loop(cfg, interval=interval, prev_tcp_sysctls=prev_tcp, cfg_path=cfg_path)
 
 
 def cmd_down(cfg: AppConfig) -> int:
     if os.geteuid() != 0:
         print("Error: gateway-down / ra_daemon down requires root (run with sudo).", file=sys.stderr)
         return 1
+
+    # Unload launchd KeepAlive daemon first so it won't immediately respawn ra_daemon
+    try:
+        from xbox_proxy.launchd import stop_launchd_gateway_if_loaded
+
+        stop_launchd_gateway_if_loaded()
+    except Exception:
+        pass
 
     iface = cfg.iface or "en0"
     det_mac, det_ll6 = _read_iface_mac_and_ll6(iface)
@@ -589,6 +1119,9 @@ def cmd_down(cfg: AppConfig) -> int:
             pass
 
     if iface and cfg.ula_gw:
+        net, _ = _ula_network_and_probe(cfg.ula_prefix, cfg.ula_gw)
+        if net is not None:
+            _run_cmd(["route", "-n", "delete", "-inet6", str(net)], timeout=5.0)
         _run_cmd(["ifconfig", iface, "inet6", _strip_zone(cfg.ula_gw), "-alias"], timeout=5.0)
     _run_cmd(["pfctl", "-a", PF_ANCHOR_NAME, "-F", "all"], timeout=5.0)
     restore_args = [
@@ -609,6 +1142,9 @@ def cmd_down(cfg: AppConfig) -> int:
             "iface": iface,
             "src_ll6": src_ll6,
             "target_ll6": target_ll6 or None,
+            "target_reachable": False,
+            "xbox_guas": [],
+            "ula_route_active": False,
             "prefixes": [],
             "dns_ips": [],
             "packets_sent": 0,
@@ -633,9 +1169,10 @@ def main(argv: list[str] | None = None) -> int:
     p_down.add_argument("--config", default=str(LOCAL_CONFIG_PATH))
 
     args = parser.parse_args(argv)
-    cfg = load_config(Path(args.config))
+    cfg_path = Path(args.config)
+    cfg = load_config(cfg_path)
     if args.command == "up":
-        return cmd_up(cfg, daemonize=args.daemon, interval=args.interval)
+        return cmd_up(cfg, daemonize=args.daemon, interval=args.interval, cfg_path=cfg_path)
     return cmd_down(cfg)
 
 

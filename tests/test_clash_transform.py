@@ -41,11 +41,13 @@ def _sample_mihomo_yaml() -> dict:
         "tun": {
             "enable": True,
             "stack": "mips",
+            "mtu": 9000,
             "dns-hijack": ["any:53"],
         },
         "dns": {
             "enable": True,
             "enhanced-mode": "fake-ip",
+            "fake-ip-range6": "2001:2::0/64",
             "fake-ip-filter": ["*.lan", "time.*.com", "time.*.com"],
         },
         "proxies": [
@@ -106,6 +108,8 @@ def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
     assert once["tcp-concurrent"] is True
     assert once["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
     assert once["tun"]["stack"] == "mixed"
+    assert once["tun"]["endpoint-independent-nat"] is True
+    assert once["tun"]["mtu"] == 1500
     assert once["tun"]["processors-per-channel"] == 4
     assert all(p.get("disable-reuse") is True for p in once["proxies"] if p["type"] == "anytls")
     turbo_group = next(g for g in once["proxy-groups"] if g["name"] == "Xbox-Turbo")
@@ -122,6 +126,7 @@ def test_transform_mihomo_config_idempotent_and_preserves_existing() -> None:
     assert "+.example.invalid" in once["sniffer"]["skip-domain"]
     assert "+.ts.net" in once["sniffer"]["skip-domain"]
     assert once["sniffer"]["skip-domain"].count("+.lan") == 1
+    assert once["dns"]["fake-ip-range6"] == "fdfe:dcba:9876::/64"
     assert once["dns"]["fake-ip-filter"].count("time.*.com") == 1
     assert "+.msftconnecttest.com" in once["dns"]["fake-ip-filter"]
     assert "teredo.ipv6.microsoft.com" in once["dns"]["fake-ip-filter"]
@@ -283,9 +288,12 @@ def test_script_js_inject_remove_idempotent_and_executes_in_node() -> None:
         assert out["allow-lan"] is True
         assert out["tcp-concurrent"] is True
         assert out["tun"]["stack"] == "mixed"
+        assert out["tun"]["endpoint-independent-nat"] is True
+        assert out["tun"]["mtu"] == 1500
         assert out["tun"]["processors-per-channel"] == 4
         assert any(g["name"] == "Xbox-Turbo" and g["strategy"] == "round-robin" for g in out["proxy-groups"])
         assert all(p.get("disable-reuse") is True for p in out["proxies"] if p["type"] == "anytls")
+        assert out["dns"]["fake-ip-range6"] == "fdfe:dcba:9876::/64"
         assert out["dns"]["nameserver-policy"]["+.assets1.xboxlive.com"] == ["https://223.5.5.5/dns-query#DIRECT"]
         assert out["proxy-groups"][0]["name"] == "Xbox"
         assert out["tun"]["dns-hijack"] == ["any:53", "tcp://any:53"]
@@ -346,12 +354,17 @@ def test_apply_and_restore_clash_integration_backups(tmp_path: Path, monkeypatch
     assert clash.SCRIPT_BEGIN_MARKER in (profiles_dir / "other.js").read_text(encoding="utf-8")
     assert res["profile_scripts_updated_count"] == 2
     updated_dns = yaml.safe_load((verge_dir / "dns_config.yaml").read_text(encoding="utf-8"))
+    assert updated_dns["dns"]["fake-ip-range6"] == "fdfe:dcba:9876::/64"
     assert "+.msftconnecttest.com" in updated_dns["dns"]["fake-ip-filter"]
     # Original clash-verge.yaml on disk stays untouched while hot-reload sends transformed payload
     assert yaml.safe_load((verge_dir / "clash-verge.yaml").read_text(encoding="utf-8"))["allow-lan"] is False
     reloaded_yaml = yaml.safe_load(fake_client.reload_config_payload.call_args.args[0])
     assert reloaded_yaml["allow-lan"] is True
+    assert reloaded_yaml["dns"]["fake-ip-range6"] == "fdfe:dcba:9876::/64"
     assert reloaded_yaml["proxy-groups"][0]["name"] == "Xbox"
+    # Changing fake-ip-range6 from 2001:2::0/64 -> fdfe:dcba:9876::/64 flushes stale Fake-IP cache
+    assert res["fakeip_cache_flushed"] is True
+    assert fake_client.flush_fakeip_cache.call_count == 1
 
     # Re-applying must NOT overwrite original backup files
     clash.apply_clash_integration(cfg, client=fake_client)

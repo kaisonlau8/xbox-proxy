@@ -11,8 +11,17 @@ import re
 import tempfile
 from typing import Any
 
+def _resolve_data_dir() -> Path:
+    env_dir = os.environ.get("XBOX_PROXY_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if ".app/Contents/" in str(PROJECT_ROOT):
+        return Path.home() / "Library" / "Application Support" / "xbox-proxy"
+    return PROJECT_ROOT / "data"
+
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = PROJECT_ROOT / "data"
+DATA_DIR = _resolve_data_dir()
 LOCAL_CONFIG_PATH = DATA_DIR / "config.local.json"
 RA_STATE_PATH = DATA_DIR / "ra_state.json"
 RA_PID_PATH = DATA_DIR / "ra_daemon.pid"
@@ -59,7 +68,7 @@ class AppConfig:
     mac_ether: str = ""
     mac_ll6: str = ""
     router_ip: str = ""
-    xbox_ip: str = "10.10.10.103"
+    xbox_ip: str = "192.168.1.103"
     xbox_mac: str = ""
     xbox_ll6: str = ""
     xbox_guas: list[str] = field(default_factory=list)

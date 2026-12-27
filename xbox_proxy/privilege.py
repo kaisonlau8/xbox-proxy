@@ -21,9 +21,18 @@ def _escape_applescript_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def run_with_osascript(argv: list[str], timeout: int = 60) -> dict[str, Any]:
+def run_with_osascript(
+    argv: list[str],
+    timeout: int = 60,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Execute argv with macOS admin privileges via /usr/bin/osascript."""
-    shell_cmd = " ".join(shlex.quote(str(arg)) for arg in argv)
+    env_prefix = ""
+    if env:
+        pairs = [f"{k}={shlex.quote(str(v))}" for k, v in env.items() if k and v is not None]
+        if pairs:
+            env_prefix = " ".join(pairs) + " "
+    shell_cmd = env_prefix + " ".join(shlex.quote(str(arg)) for arg in argv)
     sudo_cmd = f"sudo {shell_cmd}"
     script = f'do shell script "{_escape_applescript_string(shell_cmd)}" with administrator privileges'
     try:

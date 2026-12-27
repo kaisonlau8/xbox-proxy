@@ -16,7 +16,7 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=1.0.5" />
+  <link rel="stylesheet" href="/styles.css?v=1.1.0" />
 </head>
 <body>
   <header class="topbar" role="banner">
@@ -496,6 +496,15 @@
             <ul class="check-list" id="preflight-list"></ul>
 
             <div class="section-head spacer-top">
+              <h3 class="sub-heading">进程保活与开机自启动 (launchd)</h3>
+            </div>
+            <div class="action-row">
+              <button type="button" class="btn btn-sm btn-primary" id="btn-autostart-install">启用保活与开机自启</button>
+              <button type="button" class="btn btn-sm" id="btn-autostart-uninstall">关闭开机自启</button>
+              <span class="toolbar-note mono" id="autostart-status-note">检测中…</span>
+            </div>
+
+            <div class="section-head spacer-top">
               <h3 class="sub-heading">Clash 配置管理</h3>
             </div>
             <div class="action-row">
@@ -605,6 +614,6 @@
     </section>
   </main>
 
-  <script type="module" src="/app.js?v=1.0.5"></script>
+  <script type="module" src="/app.js?v=1.1.0"></script>
 </body>
 </html>
